@@ -35,6 +35,12 @@
 
 ---
 
+## 🧭 Local Development Note
+
+For a local setup, start each service in its own terminal and keep Redis running before launching the frontend. The backend, realtime server, compiler service, and client each use separate environment files and ports, so it is best to follow the setup order in this README from top to bottom.
+
+---
+
 ## 🎯 What is CodeDuel?
 
 CodeDuel is a **full-stack, distributed competitive programming platform** inspired by LeetCode but built for real-time 1v1 duels. Two developers are matched by ELO rating, given the same algorithmic problem, and race to solve it correctly — faster than their opponent. Submissions are compiled and judged server-side, and the winner earns ELO.
