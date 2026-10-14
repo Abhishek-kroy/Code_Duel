@@ -14,6 +14,22 @@ const runCode        = require("./services/runCode");
 const { getLanguageConfig } = require("./services/languageConfig");
 const saveSubmission = require("./services/saveSubmission");
 const { authenticateToken } = require("./services/auth");
+const { createRateLimiter } = require("./middlewares/rateLimiter");
+
+// Rate limiters for execution endpoints (configurable via env vars)
+const submitRateLimiter = createRateLimiter({
+    windowMs: Number(process.env.RATE_LIMIT_SUBMIT_WINDOW_MS) || 3000,
+    max: Number(process.env.RATE_LIMIT_SUBMIT_MAX) || 1,
+    prefix: "rl:submit:",
+    message: "Submission rate limit reached. Please wait before submitting again.",
+});
+
+const runRateLimiter = createRateLimiter({
+    windowMs: Number(process.env.RATE_LIMIT_RUN_WINDOW_MS) || 2000,
+    max: Number(process.env.RATE_LIMIT_RUN_MAX) || 1,
+    prefix: "rl:run:",
+    message: "Run rate limit reached. Please wait before running tests again.",
+});
 
 const app = express();
 
@@ -91,7 +107,7 @@ function cleanup(dir) {
    Body: { problemId, code }
    Response: { success, verdict, passed, total }
 ───────────────────────────────────────── */
-app.post("/submit", authenticateToken, async (req, res) => {
+app.post("/submit", submitRateLimiter, authenticateToken, async (req, res) => {
     const { problemId, code, language } = req.body;
     const userId = req.user.uid;
     const lang = language || "cpp";
@@ -171,7 +187,7 @@ app.post("/submit", authenticateToken, async (req, res) => {
      ]
    }
 ───────────────────────────────────────── */
-app.post("/run", authenticateToken, async (req, res) => {
+app.post("/run", runRateLimiter, authenticateToken, async (req, res) => {
     const { problemId, code, customInput, language } = req.body;
     const isCustom = customInput !== undefined && customInput !== null;
     const lang = language || "cpp";

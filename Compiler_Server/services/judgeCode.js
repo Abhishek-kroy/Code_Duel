@@ -55,11 +55,28 @@ async function judgeCode(problemId, code, language = "cpp") {
 
         console.log(`🏁 [judgeCode] Compilation succeeded! Starting test cases execution...`);
 
+        // Phase 6: Submission-level wall-clock cap (independent of per-testcase timeout)
+        const submissionWallClockLimit = Number(process.env.SUBMISSION_WALL_CLOCK_CAP_MS) || 20000;
+        const judgeStartTime = Date.now();
+
         const spawnCmd = command(compileResult);
         const spawnArgs = args(compileResult);
 
         for (let i = 0; i < total; i++) {
-            console.log(`🏁 [judgeCode] Running test case #${i + 1} / ${total}`);
+            const elapsed = Date.now() - judgeStartTime;
+            if (elapsed > submissionWallClockLimit) {
+                console.warn(
+                    `🏁 [judgeCode] Submission-level wall-clock limit (${submissionWallClockLimit}ms) exceeded after ${elapsed}ms on test case #${i + 1}`
+                );
+                return {
+                    success: false,
+                    verdict: "Time Limit Exceeded",
+                    passed,
+                    total
+                };
+            }
+
+            console.log(`🏁 [judgeCode] Running test case #${i + 1} / ${total} (elapsed: ${elapsed}ms)`);
             const testCase = problem.testCases[i];
 
             console.log(`   - Input length:  ${testCase.input ? testCase.input.length : 0} chars`);

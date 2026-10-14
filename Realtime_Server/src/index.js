@@ -7,6 +7,7 @@ const { registerSocketHandlers } = require('./socket');
 const { startMatchmaker, stopMatchmaker } = require('./matchmaker');
 const { startResultWorker } = require('./queue/resultWorker');
 const { eloWorker }         = require('./queue/eloWorker');
+const { startDisconnectWorker } = require('./queue/disconnectWorker');
 
 const app = express();
 const server = http.createServer(app);
@@ -63,14 +64,8 @@ registerSocketHandlers(io);
 // ── Internal HTTP endpoints ────────────────────────────────────────────────────
 app.use(require('express').json());
 
-const INTERNAL_SECRET = process.env.INTERNAL_SECRET || '';
-
-function internalAuth(req, res, next) {
-  if (req.headers['x-internal-secret'] !== INTERNAL_SECRET) {
-    return res.status(403).json({ error: 'Forbidden' });
-  }
-  next();
-}
+const { createInternalAuthMiddleware } = require('./middlewares/internalAuth');
+const internalAuth = createInternalAuthMiddleware({ redisClient });
 
 /**
  * POST /internal/match-result
@@ -105,15 +100,9 @@ app.post('/internal/match-result', internalAuth, async (req, res) => {
 
 // ── Boot ──────────────────────────────────────────────────────────────────────
 async function start() {
-  try {
-    await redisClient.connect();
-  } catch (err) {
-    console.error('Failed to connect to Redis:', err.message);
-    process.exit(1);
-  }
-
   const matchmakerHandle = startMatchmaker(io);
   const resultWorker     = startResultWorker(io);
+  const disconnectWorker = startDisconnectWorker(io);
   // eloWorker auto-starts on require; grab reference for clean shutdown
   const _eloWorker       = eloWorker;
 
@@ -147,6 +136,7 @@ async function start() {
     // 3. Close BullMQ workers (releases blocking Redis connections)
     await Promise.allSettled([
       resultWorker.close(),
+      disconnectWorker.close(),
       _eloWorker.close(),
     ]);
 

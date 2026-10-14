@@ -4,6 +4,11 @@ const { db } = require("../config/firebase");
 const { FieldValue } = require("firebase-admin/firestore");
 const { authenticateToken } = require("../middlewares/auth");
 
+let redisClient = null;
+try {
+  redisClient = require("../redis/client");
+} catch (_) {}
+
 // Helper to generate a 6-character random mixed-case alphanumeric room code
 function generateRoomCode() {
   const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -25,7 +30,30 @@ router.post("/create", authenticateToken, async (req, res) => {
     return res.status(400).json({ error: "Host ID not found in token" });
   }
 
+  const idempotencyKey = req.body?.idempotencyKey || req.headers["x-idempotency-key"];
+
   try {
+    // Idempotency check for player-initiated private room creation
+    if (idempotencyKey) {
+      const redisKey = `client_room_attempt:${hostId}:${idempotencyKey}`;
+      if (redisClient) {
+        const cached = await redisClient.get(redisKey).catch(() => null);
+        if (cached) {
+          console.log(`[POST /api/rooms/create] Idempotent hit (Redis): key=${redisKey}`);
+          return res.status(200).json(JSON.parse(cached));
+        }
+      }
+      const attemptDocId = `${hostId}_${idempotencyKey}`;
+      const snap = await db.collection("clientRoomAttempts").doc(attemptDocId).get().catch(() => null);
+      if (snap && snap.exists) {
+        const data = snap.data();
+        if (redisClient) {
+          await redisClient.set(redisKey, JSON.stringify({ roomId: data.roomId, roomCode: data.roomCode }), "EX", 300).catch(() => {});
+        }
+        console.log(`[POST /api/rooms/create] Idempotent hit (Firestore): attempt=${attemptDocId}`);
+        return res.status(200).json({ roomId: data.roomId, roomCode: data.roomCode });
+      }
+    }
     // 1. Pick a random problem from the 'problems' collection
     const docRefs = await db.collection("problems").listDocuments();
     let problemId = "";
@@ -93,6 +121,19 @@ router.post("/create", authenticateToken, async (req, res) => {
 
     const docRef = await db.collection("rooms").add(roomDoc);
     console.log(`[POST /api/rooms/create] Created room document ${docRef.id} with code ${roomCode}`);
+
+    if (idempotencyKey) {
+      const payload = { roomId: docRef.id, roomCode };
+      if (redisClient) {
+        await redisClient.set(`client_room_attempt:${hostId}:${idempotencyKey}`, JSON.stringify(payload), "EX", 300).catch(() => {});
+      }
+      await db.collection("clientRoomAttempts").doc(`${hostId}_${idempotencyKey}`).set({
+        roomId: docRef.id,
+        roomCode,
+        hostId,
+        createdAt: FieldValue.serverTimestamp(),
+      }).catch(() => {});
+    }
 
     return res.status(201).json({
       roomId: docRef.id,
@@ -197,13 +238,34 @@ const { internalAuth } = require("../middlewares/internalAuth");
  * Returns { roomId }
  */
 router.post("/create-internal", internalAuth, async (req, res) => {
-  const { player1Id, player2Id } = req.body;
+  const { player1Id, player2Id, matchAttemptId } = req.body;
 
   if (!player1Id || !player2Id) {
     return res.status(400).json({ error: "player1Id and player2Id are required" });
   }
 
   try {
+    // Idempotency check: return existing room if this matchAttemptId was already processed
+    if (matchAttemptId) {
+      const redisKey = `match_attempt:${matchAttemptId}`;
+      if (redisClient) {
+        const cachedRoomId = await redisClient.get(redisKey).catch(() => null);
+        if (cachedRoomId) {
+          console.log(`[POST /api/rooms/create-internal] Idempotent hit (Redis): matchAttemptId=${matchAttemptId} -> roomId=${cachedRoomId}`);
+          return res.status(200).json({ roomId: cachedRoomId });
+        }
+      }
+
+      const attemptSnap = await db.collection("matchAttempts").doc(matchAttemptId).get().catch(() => null);
+      if (attemptSnap && attemptSnap.exists) {
+        const existingRoomId = attemptSnap.data().roomId;
+        if (redisClient) {
+          await redisClient.set(redisKey, existingRoomId, "EX", 300).catch(() => {});
+        }
+        console.log(`[POST /api/rooms/create-internal] Idempotent hit (Firestore): matchAttemptId=${matchAttemptId} -> roomId=${existingRoomId}`);
+        return res.status(200).json({ roomId: existingRoomId });
+      }
+    }
     // 1. Pick a random problem (same logic as /create)
     const docRefs = await db.collection("problems").listDocuments();
     let problemId = "";
@@ -269,6 +331,20 @@ router.post("/create-internal", internalAuth, async (req, res) => {
       `[POST /api/rooms/create-internal] Created room ${docRef.id} ` +
       `(${roomCode}) for ${player1Id} vs ${player2Id} — problem: ${problemId}`
     );
+
+    // Save idempotency record before returning response
+    if (matchAttemptId) {
+      const redisKey = `match_attempt:${matchAttemptId}`;
+      if (redisClient) {
+        await redisClient.set(redisKey, docRef.id, "EX", 300).catch(() => {});
+      }
+      await db.collection("matchAttempts").doc(matchAttemptId).set({
+        roomId: docRef.id,
+        player1Id,
+        player2Id,
+        createdAt: FieldValue.serverTimestamp(),
+      }).catch(() => {});
+    }
 
     return res.status(201).json({ roomId: docRef.id });
   } catch (error) {

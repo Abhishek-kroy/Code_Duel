@@ -1,0 +1,25 @@
+{
+  "name": "codeduel-workspace",
+  "version": "1.0.0",
+  "description": "CodeDuel multi-service launcher",
+  "scripts": {
+    "redis": "powershell -ExecutionPolicy Bypass -File ./scripts/start-redis.ps1",
+    "backend": "cd Code_Duel_B && npm run dev",
+    "realtime": "cd Realtime_Server && npm run dev",
+    "compiler": "cd Compiler_Server && npm start",
+    "frontend": "cd Code_Duel_F && npm run dev",
+    "start": "concurrently -k -p \"[{name}]\" -n \"REDIS,BACKEND,REALTIME,COMPILER,FRONTEND\" -c \"red.bold,blue.bold,yellow.bold,magenta.bold,cyan.bold\" \"npm run redis\" \"npm run backend\" \"npm run realtime\" \"npm run compiler\" \"npm run frontend\"",
+    "dev": "npm run start",
+    "stop": "powershell -ExecutionPolicy Bypass -File ./scripts/stop-all.ps1",
+    "test": "node scripts/test-all-phases.js",
+    "test:phase1": "node scripts/test-phase1.js",
+    "test:phase2": "node scripts/test-phase2.js",
+    "test:phase3": "node scripts/test-phase3.js",
+    "test:phase4": "node scripts/test-phase4.js",
+    "test:phase5": "node scripts/test-phase5.js",
+    "test:phase6": "node scripts/test-phase6.js"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.4"
+  }
+}

@@ -3,6 +3,22 @@ const router  = express.Router();
 const { db }  = require("../config/firebase");
 const { FieldValue } = require("firebase-admin/firestore");
 const { authenticateToken } = require("../middlewares/auth");
+const { createRateLimiter } = require("../middlewares/rateLimiter");
+
+// Auth-sensitive rate limiters
+const initRateLimiter = createRateLimiter({
+  windowMs: Number(process.env.RATE_LIMIT_INIT_WINDOW_MS) || 60 * 1000,
+  max: Number(process.env.RATE_LIMIT_INIT_MAX) || 20,
+  prefix: "rl:init:",
+  message: "Too many initialization requests. Please try again later.",
+});
+
+const friendRequestRateLimiter = createRateLimiter({
+  windowMs: Number(process.env.RATE_LIMIT_FRIENDS_WINDOW_MS) || 60 * 1000,
+  max: Number(process.env.RATE_LIMIT_FRIENDS_MAX) || 30,
+  prefix: "rl:friends:",
+  message: "Too many friend requests. Please try again later.",
+});
 
 /**
  * POST /api/users/init
@@ -14,7 +30,7 @@ const { authenticateToken } = require("../middlewares/auth");
  * Expects Bearer ID token in Authorization header.
  * Body: { displayName, photoURL }
  */
-router.post("/init", authenticateToken, async (req, res) => {
+router.post("/init", initRateLimiter, authenticateToken, async (req, res) => {
     const { uid, email } = req.user;
     const { displayName, photoURL, username: rawUsername } = req.body;
 
@@ -261,7 +277,7 @@ router.get("/friends", authenticateToken, async (req, res) => {
  * Sends a friend request (stored in the target's pendingRequests array).
  * Body: { email }
  */
-router.post("/friends/request", authenticateToken, async (req, res) => {
+router.post("/friends/request", friendRequestRateLimiter, authenticateToken, async (req, res) => {
     const { uid } = req.user;
     const { email } = req.body;
 
@@ -330,7 +346,7 @@ router.get("/friends/pending", authenticateToken, async (req, res) => {
  * Accepts a pending friend request.
  * Body: { fromUid }
  */
-router.post("/friends/accept", authenticateToken, async (req, res) => {
+router.post("/friends/accept", friendRequestRateLimiter, authenticateToken, async (req, res) => {
     const { uid } = req.user;
     const { fromUid } = req.body;
     if (!fromUid) return res.status(400).json({ error: "fromUid is required" });
@@ -368,7 +384,7 @@ router.post("/friends/accept", authenticateToken, async (req, res) => {
  * Declines / removes a pending friend request.
  * Body: { fromUid }
  */
-router.post("/friends/decline", authenticateToken, async (req, res) => {
+router.post("/friends/decline", friendRequestRateLimiter, authenticateToken, async (req, res) => {
     const { uid } = req.user;
     const { fromUid } = req.body;
     if (!fromUid) return res.status(400).json({ error: "fromUid is required" });
@@ -395,7 +411,7 @@ router.post("/friends/decline", authenticateToken, async (req, res) => {
  * Legacy direct-add (kept for backward compat — now just calls request flow).
  * Adds a mutual friend by searching for their email.
  */
-router.post("/friends/add", authenticateToken, async (req, res) => {
+router.post("/friends/add", friendRequestRateLimiter, authenticateToken, async (req, res) => {
     const { uid } = req.user;
     const { email } = req.body;
 
@@ -444,7 +460,7 @@ router.post("/friends/add", authenticateToken, async (req, res) => {
  * POST /api/users/friends/remove
  * Removes a mutual friend.
  */
-router.post("/friends/remove", authenticateToken, async (req, res) => {
+router.post("/friends/remove", friendRequestRateLimiter, authenticateToken, async (req, res) => {
     const { uid } = req.user;
     const { friendId } = req.body;
 

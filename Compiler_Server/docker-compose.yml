@@ -1,0 +1,69 @@
+# docker-compose.yml
+# Pre-warms and launches the persistent language runner containers for CodeDuel sandbox.
+#
+# Production Security Invariants:
+# 1. network_mode: "none" -> zero access to internet, LAN, or host network interfaces.
+# 2. mem_limit & cpus    -> protects host server from resource starvation.
+# 3. pids_limit: 64      -> protects host from fork bombs.
+# 4. volume mount        -> mounts ONLY the shared ./temp directory to /temp. Host code and secrets are not accessible.
+
+services:
+  codeduel-sandbox-cpp:
+    image: ${DOCKER_CPP_IMAGE:-gcc:13}
+    container_name: codeduel-sandbox-cpp
+    restart: always
+    network_mode: "none"
+    deploy:
+      resources:
+        limits:
+          cpus: "${DOCKER_CPU_LIMIT:-1.5}"
+          memory: "${DOCKER_MEM_LIMIT:-512M}"
+          pids: ${DOCKER_PIDS_LIMIT:-64}
+    volumes:
+      - ./temp:/temp:rw
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  codeduel-sandbox-c:
+    image: ${DOCKER_C_IMAGE:-gcc:13}
+    container_name: codeduel-sandbox-c
+    restart: always
+    network_mode: "none"
+    deploy:
+      resources:
+        limits:
+          cpus: "${DOCKER_CPU_LIMIT:-1.5}"
+          memory: "${DOCKER_MEM_LIMIT:-512M}"
+          pids: ${DOCKER_PIDS_LIMIT:-64}
+    volumes:
+      - ./temp:/temp:rw
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  codeduel-sandbox-python:
+    image: ${DOCKER_PYTHON_IMAGE:-python:3.11-slim}
+    container_name: codeduel-sandbox-python
+    restart: always
+    network_mode: "none"
+    deploy:
+      resources:
+        limits:
+          cpus: "${DOCKER_CPU_LIMIT:-1.5}"
+          memory: "${DOCKER_MEM_LIMIT:-512M}"
+          pids: ${DOCKER_PIDS_LIMIT:-64}
+    volumes:
+      - ./temp:/temp:rw
+    entrypoint: ["tail", "-f", "/dev/null"]
+
+  codeduel-sandbox-java:
+    image: ${DOCKER_JAVA_IMAGE:-eclipse-temurin:21-jdk-jammy}
+    container_name: codeduel-sandbox-java
+    restart: always
+    network_mode: "none"
+    deploy:
+      resources:
+        limits:
+          cpus: "${DOCKER_CPU_LIMIT:-1.5}"
+          memory: "${DOCKER_MEM_LIMIT:-512M}"
+          pids: ${DOCKER_PIDS_LIMIT:-64}
+    volumes:
+      - ./temp:/temp:rw
+    entrypoint: ["tail", "-f", "/dev/null"]

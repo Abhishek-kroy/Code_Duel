@@ -1,6 +1,8 @@
 const redisClient = require('../../redis/client');
 const { joinQueue, leaveQueue } = require('../matchmaker/queue');
 const { checkAndStart } = require('../matchmaker');
+const { handleSocketDisconnect } = require('./disconnectHandler');
+const { internalPost } = require('../http/backend');
 
 const ONLINE_USERS_KEY = 'online_users';
 
@@ -32,18 +34,64 @@ function registerSocketHandlers(io) {
 
         // Join a room named after the userId for targeted emissions later
         socket.join(userId);
+        socket.userId = userId;
 
         console.log(`[socket] registered: userId=${userId} socketId=${socket.id}`);
         socket.emit('registered', { userId, socketId: socket.id });
+
+        // Check for active match reconnect
+        const activeRoomId = await redisClient.get(`active_room:${userId}`).catch(() => null);
+        if (activeRoomId) {
+          socket.activeRoomId = activeRoomId;
+          socket.join(activeRoomId);
+
+          try {
+            const reconnectRes = await internalPost(`/internal/rooms/${activeRoomId}/reconnect`, { userId });
+            if (reconnectRes.reconnected) {
+              console.log(`[socket] 🔄 Player ${userId} reconnected to active match room: ${activeRoomId}`);
+              socket.emit('match-reconnected', { roomId: activeRoomId, status: reconnectRes.status });
+              socket.to(activeRoomId).emit('opponent-reconnected', { userId, roomId: activeRoomId });
+            } else if (reconnectRes.completed) {
+              console.log(`[socket] Player ${userId} reconnected to already-completed room: ${activeRoomId}`);
+              socket.emit('match-already-completed', { roomId: activeRoomId, status: reconnectRes.status });
+              await redisClient.del(`active_room:${userId}`).catch(() => {});
+            }
+          } catch (err) {
+            console.error(`[socket] Reconnect check error for ${userId} in ${activeRoomId}:`, err.message);
+          }
+        }
       } catch (err) {
         console.error(`[socket] register error for ${userId}:`, err.message);
         socket.emit('error', { message: 'Registration failed, please retry' });
       }
     });
 
+const QUEUE_RATE_LIMIT_WINDOW_MS = Number(process.env.QUEUE_RATE_LIMIT_WINDOW_MS) || 2000;
+const QUEUE_RATE_LIMIT_MAX = Number(process.env.QUEUE_RATE_LIMIT_MAX) || 2;
+const socketQueueHistory = new Map();
+
+function isSocketQueueRateLimited(socketId) {
+  const now = Date.now();
+  let timestamps = socketQueueHistory.get(socketId) || [];
+  timestamps = timestamps.filter((t) => now - t < QUEUE_RATE_LIMIT_WINDOW_MS);
+  if (timestamps.length >= QUEUE_RATE_LIMIT_MAX) {
+    socketQueueHistory.set(socketId, timestamps);
+    return true;
+  }
+  timestamps.push(now);
+  socketQueueHistory.set(socketId, timestamps);
+  return false;
+}
+
     // ── join-queue ───────────────────────────────────────────────────────────
     // Payload: { userId: string, rating: number }
     socket.on('join-queue', async ({ userId, rating } = {}) => {
+      if (isSocketQueueRateLimited(socket.id)) {
+        console.warn(`[socket] join-queue rate limit exceeded for socketId=${socket.id} userId=${userId}`);
+        socket.emit('queue-error', { message: 'Too many queue operations. Please slow down.' });
+        socket.emit('queue-rate-limited', { retryAfterMs: QUEUE_RATE_LIMIT_WINDOW_MS });
+        return;
+      }
       if (!userId || rating == null) {
         socket.emit('queue-error', { message: 'join-queue requires userId and rating' });
         return;
@@ -62,6 +110,12 @@ function registerSocketHandlers(io) {
     // ── leave-queue ──────────────────────────────────────────────────────────
     // Payload: { userId: string }
     socket.on('leave-queue', async ({ userId } = {}) => {
+      if (isSocketQueueRateLimited(socket.id)) {
+        console.warn(`[socket] leave-queue rate limit exceeded for socketId=${socket.id} userId=${userId}`);
+        socket.emit('queue-error', { message: 'Too many queue operations. Please slow down.' });
+        socket.emit('queue-rate-limited', { retryAfterMs: QUEUE_RATE_LIMIT_WINDOW_MS });
+        return;
+      }
       if (!userId) return;
       try {
         await leaveQueue(userId);
@@ -110,26 +164,22 @@ function registerSocketHandlers(io) {
 
     // ── disconnect ──────────────────────────────────────────────────────────
     socket.on('disconnect', async (reason) => {
-      const userId = socketToUser.get(socket.id);
+      const userId = socketToUser.get(socket.id) || socket.userId;
 
       if (userId) {
         try {
           // Auto-remove from queue on disconnect so they don't stay as phantom players
           await leaveQueue(userId).catch(() => {});
 
-          // Only remove the entry if this socket is still the current one
-          // (guards against a race where the user reconnected quickly)
-          const currentSocketId = await redisClient.hget(ONLINE_USERS_KEY, userId);
-          if (currentSocketId === socket.id) {
-            await redisClient.hdel(ONLINE_USERS_KEY, userId);
-            console.log(`[socket] removed from online_users: userId=${userId}`);
-          }
+          // Trigger disconnect grace handler
+          await handleSocketDisconnect(socket, io, userId);
         } catch (err) {
           console.error(`[socket] disconnect cleanup error for ${userId}:`, err.message);
         }
 
         socketToUser.delete(socket.id);
       }
+      socketQueueHistory.delete(socket.id);
 
       console.log(`[socket] client disconnected: ${socket.id} (userId=${userId ?? 'unregistered'}) — ${reason}`);
     });

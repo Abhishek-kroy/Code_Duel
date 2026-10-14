@@ -26,6 +26,16 @@ service cloud.firestore {
       // Create: any authenticated user
       allow create: if request.auth != null;
       // Update: only current participants or joining players
+      // PRODUCTION TODO (Durable match-integrity fix):
+      // Restrict client updates so clients cannot mutate score, testCasesPassed, solved, progress.
+      // Once the backend/BullMQ pipeline writes authoritative test verdicts into room docs,
+      // activate the field restriction:
+      // !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+      //   'participants.' + request.auth.uid + '.score',
+      //   'participants.' + request.auth.uid + '.testCasesPassed',
+      //   'participants.' + request.auth.uid + '.solved',
+      //   'participants.' + request.auth.uid + '.progress'
+      // ]);
       allow update: if request.auth != null &&
         (resource.data.participants[request.auth.uid] != null ||
          request.resource.data.participants[request.auth.uid] != null);

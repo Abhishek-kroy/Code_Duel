@@ -2,20 +2,21 @@ const express = require("express");
 const router  = express.Router();
 const { db }  = require("../config/firebase");
 const { authenticateToken } = require("../middlewares/auth");
+const { generateInternalAuthHeaders } = require("../middlewares/internalAuth");
 
-const REALTIME_URL    = process.env.REALTIME_SERVER_URL  || "http://localhost:3001";
-const INTERNAL_SECRET = process.env.INTERNAL_SECRET      || "super-secret-internal-key-change-in-prod";
+const REALTIME_URL = process.env.REALTIME_SERVER_URL || "http://localhost:3001";
 
 /**
  * Push a match-result job to the BullMQ queue via the Realtime Server's
- * internal HTTP endpoint.  This keeps BullMQ knowledge out of the backend.
+ * internal HTTP endpoint. Authenticated via HMAC-SHA256 signature headers.
  */
 async function enqueueMatchResult(payload) {
+  const authHeaders = generateInternalAuthHeaders(payload);
   const res = await fetch(`${REALTIME_URL}/internal/match-result`, {
     method:  "POST",
     headers: {
-      "Content-Type":     "application/json",
-      "x-internal-secret": INTERNAL_SECRET,
+      "Content-Type": "application/json",
+      ...authHeaders,
     },
     body: JSON.stringify(payload),
   });
@@ -31,12 +32,8 @@ async function enqueueMatchResult(payload) {
  * POST /api/matches/complete
  *
  * Called by the frontend at the end of every match (public or private).
- * Fetches both players' current ELO ratings from Firestore, then pushes a
- * job to the BullMQ "match-results" queue so the ELO worker updates them
- * atomically.
- *
- * For ties, winnerId = loserId = 'tie' is NOT valid here — the caller
- * must pass both participant IDs separately.
+ * Verifies the claimed outcome against authoritative room state, fetches
+ * current ELO ratings, and enqueues the ELO update job.
  *
  * Requires Bearer ID token in Authorization header.
  *
@@ -80,7 +77,101 @@ router.post("/complete", authenticateToken, async (req, res) => {
   }
 
   try {
-    // Fetch both players' current ratings in parallel
+    // 1. Authoritative Room Outcome Verification
+    const roomSnap = await db.collection("rooms").doc(roomId).get();
+    if (!roomSnap.exists) {
+      console.warn(`[POST /api/matches/complete] Room not found: roomId=${roomId}`);
+      return res.status(404).json({ error: "Room not found" });
+    }
+
+    const roomData = roomSnap.data() || {};
+    const participants = roomData.participants || {};
+
+    if (!participants[player1Id] || !participants[player2Id]) {
+      console.warn(`[POST /api/matches/complete] Missing participants in room doc: roomId=${roomId}`);
+      return res.status(400).json({
+        error: "One or both players are not registered participants of this room",
+      });
+    }
+
+    // PRODUCTION TODO: Durable fix for match-result integrity:
+    // Stop letting clients write their own score/testCasesPassed/solved/progress into Firestore directly.
+    // Authoritative scores and solved status should only ever be written by a trusted backend process
+    // derived from Compiler_Server's judged result (e.g. via BullMQ results queue).
+    // Firestore security rules for rooms/{roomId} must restrict client writes so participant score fields
+    // are immutable to clients (enforced via request.resource.data.diff(resource.data).affectedKeys()).
+
+    if (!isDraw) {
+      if (winnerId !== player1Id && winnerId !== player2Id) {
+        return res.status(400).json({ error: "winnerId must be one of the match participants" });
+      }
+      if (loserId !== player1Id && loserId !== player2Id) {
+        return res.status(400).json({ error: "loserId must be one of the match participants" });
+      }
+      if (winnerId === loserId) {
+        return res.status(400).json({ error: "winnerId and loserId cannot be identical" });
+      }
+
+      const winnerP = participants[winnerId] || {};
+      const loserP  = participants[loserId]  || {};
+
+      const winnerSolved      = Boolean(winnerP.solved);
+      const loserSolved       = Boolean(loserP.solved);
+      const winnerScore       = Number(winnerP.score ?? winnerP.testCasesPassed ?? 0);
+      const loserScore        = Number(loserP.score ?? loserP.testCasesPassed ?? 0);
+      const loserSurrendered  = Boolean(loserP.surrendered);
+
+      let isOutcomeConsistent = false;
+      if (loserSurrendered) {
+        isOutcomeConsistent = true;
+      } else if (winnerSolved && !loserSolved) {
+        isOutcomeConsistent = true;
+      } else if (winnerSolved && loserSolved) {
+        // Both solved, winner can win on time or order
+        isOutcomeConsistent = true;
+      } else if (!winnerSolved && !loserSolved) {
+        // Neither solved; win requires higher score
+        isOutcomeConsistent = winnerScore > loserScore;
+      }
+
+      if (!isOutcomeConsistent) {
+        console.warn(
+          `[POST /api/matches/complete] 409 Conflict: claimed winner=${winnerId} ` +
+          `(solved=${winnerSolved}, score=${winnerScore}) vs loser=${loserId} ` +
+          `(solved=${loserSolved}, score=${loserScore}, surrendered=${loserSurrendered}) in room=${roomId}`
+        );
+        return res.status(409).json({
+          error: "Conflict: Claimed match outcome is inconsistent with room results",
+        });
+      }
+    } else {
+      // For draw: verify neither participant solved alone and scores match
+      const p1 = participants[player1Id] || {};
+      const p2 = participants[player2Id] || {};
+      const p1Solved = Boolean(p1.solved);
+      const p2Solved = Boolean(p2.solved);
+      const p1Score  = Number(p1.score ?? p1.testCasesPassed ?? 0);
+      const p2Score  = Number(p2.score ?? p2.testCasesPassed ?? 0);
+      const p1Surrendered = Boolean(p1.surrendered);
+      const p2Surrendered = Boolean(p2.surrendered);
+
+      const isDrawConsistent =
+        p1Solved === p2Solved &&
+        p1Score === p2Score &&
+        !p1Surrendered &&
+        !p2Surrendered;
+
+      if (!isDrawConsistent) {
+        console.warn(
+          `[POST /api/matches/complete] 409 Conflict: claimed draw but room state is unequal in room=${roomId}`
+        );
+        return res.status(409).json({
+          error: "Conflict: Claimed draw is inconsistent with room results",
+        });
+      }
+    }
+
+    // 2. Fetch both players' current ratings in parallel
     const [snap1, snap2] = await Promise.all([
       db.collection("users").doc(player1Id).get(),
       db.collection("users").doc(player2Id).get(),

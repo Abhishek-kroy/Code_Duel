@@ -1,5 +1,6 @@
 const { spawn } = require("child_process");
 const path = require("path");
+const { executeSandboxed } = require("./sandbox");
 
 /**
  * Runs a command in a child process, feeds stdin, handles timeout, and returns the result.
@@ -31,6 +32,22 @@ function runCode(command, args, language, input, timeLimit = 2000) {
 
     if (pathsToPrepend.length > 0) {
         childEnv[pathKey] = pathsToPrepend.join(path.delimiter) + path.delimiter + pathVal;
+    }
+
+    // Phase 6: Route C++ through the hardened sandbox engine (resource limits, process group kill, output cap)
+    // Other languages (C, Java, Python) remain on the existing unhardened path until follow-up phases 6b, 6c, 6d.
+    if (language === "cpp") {
+        console.log(`🏃 [runCode] Routing C++ through sandboxed execution engine`);
+        return executeSandboxed({
+            command,
+            args,
+            env: childEnv,
+            input,
+            timeLimitMs: timeLimit,
+            memLimitMb: Number(process.env.SANDBOX_MEM_LIMIT_MB) || 256,
+            maxProcs: Number(process.env.SANDBOX_MAX_PROCS) || 32,
+            maxOutputBytes: Number(process.env.SANDBOX_MAX_OUTPUT_BYTES) || 1024 * 1024,
+        });
     }
 
     return new Promise((resolve) => {
