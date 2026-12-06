@@ -1,11 +1,10 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { io } from 'socket.io-client';
+import { useSocketContext } from '../context/SocketContext';
 import { Sword, Loader2, Users, Wifi, WifiOff, X, Zap, Shield, Clock } from 'lucide-react';
 
-const REALTIME_URL = import.meta.env.VITE_REALTIME_URL || 'http://localhost:3001';
-const API_BASE     = import.meta.env.VITE_API_URL      || 'http://localhost:4000';
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 // ── Queue phase states ────────────────────────────────────────────────────────
 const PHASE = {
@@ -42,14 +41,13 @@ function ElapsedTimer({ running }) {
 export default function MatchmakingPage() {
   const navigate  = useNavigate();
   const { user }  = useAuth();
-  const socketRef = useRef(null);
+  const { socket, socketRef, connected, connectError } = useSocketContext();
 
   const [phase,     setPhase]     = useState(PHASE.IDLE);
   const [rating,    setRating]    = useState(null);
   const [queueSize, setQueueSize] = useState(null);
   const [matchInfo, setMatchInfo] = useState(null);   // { opponentId, roomId }
   const [errorMsg,  setErrorMsg]  = useState('');
-  const [connected, setConnected] = useState(false);
 
   // ── Fetch user rating on mount ───────────────────────────────────────────
   useEffect(() => {
@@ -60,51 +58,36 @@ export default function MatchmakingPage() {
       .catch(() => {});
   }, [user]);
 
-  // ── Socket lifecycle ─────────────────────────────────────────────────────
   useEffect(() => {
-    if (!user) return;
+    if (!connected && connectError) {
+      setPhase((p) => (p === PHASE.QUEUED ? PHASE.ERROR : p));
+      setErrorMsg(`Cannot reach Realtime Server: ${connectError}`);
+    } else if (!connected) {
+      setPhase((p) => (p === PHASE.QUEUED ? PHASE.IDLE : p));
+    }
+  }, [connected, connectError]);
 
-    const socket = io(REALTIME_URL, { transports: ['websocket'] });
-    socketRef.current = socket;
+  // ── Shared Socket listeners ──────────────────────────────────────────────
+  useEffect(() => {
+    if (!socket) return;
 
-    socket.on('connect', () => {
-      setConnected(true);
-      socket.emit('register', user.uid);
-      console.log('[matchmaking] socket connected, registered', user.uid);
-    });
-
-    socket.on('disconnect', () => {
-      setConnected(false);
-      // If we were in queue and got disconnected, go back to idle
-      setPhase(p => (p === PHASE.QUEUED ? PHASE.IDLE : p));
-    });
-
-    socket.on('connect_error', (err) => {
-      setConnected(false);
-      setPhase(PHASE.ERROR);
-      setErrorMsg(`Cannot reach Realtime Server: ${err.message}`);
-    });
-
-    // ── Match found! ──────────────────────────────────────────────────────
-    socket.on('match-found', ({ opponentId, roomId }) => {
+    const onMatchFound = ({ opponentId, roomId }) => {
       console.log('[matchmaking] match-found!', { opponentId, roomId });
       setMatchInfo({ opponentId, roomId });
       setPhase(PHASE.MATCHED);
 
-      // Navigate to the duel room after a short celebration delay
       setTimeout(() => {
         navigate(`/duel/${roomId}`, {
           state: { fromMatchmaking: true, opponentId },
         });
       }, 2200);
-    });
-
-    return () => {
-      socket.off('match-found');
-      socket.disconnect();
-      socketRef.current = null;
     };
-  }, [user, navigate]);
+
+    socket.on('match-found', onMatchFound);
+    return () => {
+      socket.off('match-found', onMatchFound);
+    };
+  }, [socket, navigate]);
 
   // ── Handlers ─────────────────────────────────────────────────────────────
   const handleJoinQueue = () => {

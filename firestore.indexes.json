@@ -1,0 +1,60 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {
+      "collectionGroup": "submissions",
+      "fieldPath": "code",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "submissions",
+      "fieldPath": "compileError",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "submissions",
+      "fieldPath": "passed",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "submissions",
+      "fieldPath": "total",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "submissions",
+      "fieldPath": "submitCount",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "submissions",
+      "fieldPath": "executionTime",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "publicSubmissions",
+      "fieldPath": "code",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "publicSubmissions",
+      "fieldPath": "compileError",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "privateSubmissions",
+      "fieldPath": "code",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "privateSubmissions",
+      "fieldPath": "compileError",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "rooms",
+      "fieldPath": "participants",
+      "indexes": []
+    }
+  ]
+}

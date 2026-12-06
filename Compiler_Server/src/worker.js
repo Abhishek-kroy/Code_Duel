@@ -1,67 +1,44 @@
 require('dotenv').config();
-const { Worker, Queue } = require('bullmq');
+const { Worker } = require('bullmq');
 const judgeCode = require('../services/judgeCode');
-
-// ── BullMQ connection options ─────────────────────────────────────────────────
-// Supports both plain redis:// (local) and Upstash rediss:// (TLS, cloud).
-// BullMQ manages its own internal Redis connections; we pass options rather
-// than a shared ioredis instance so it can control blocking reads itself.
-const redisUrl = process.env.REDIS_URL || '';
-let connection;
-if (redisUrl.startsWith('rediss://') || redisUrl.startsWith('redis://')) {
-  const parsed = new URL(redisUrl);
-  connection = {
-    host:     parsed.hostname,
-    port:     Number(parsed.port) || (redisUrl.startsWith('rediss://') ? 6380 : 6379),
-    password: parsed.password || undefined,
-    username: parsed.username || undefined,
-    tls:      redisUrl.startsWith('rediss://') ? {} : undefined,
-  };
-} else {
-  // Legacy fallback: plain host + port env vars
-  connection = {
-    host: process.env.REDIS_HOST || 'localhost',
-    port: Number(process.env.REDIS_PORT) || 6379,
-  };
-}
-
-// ── Results queue (producer side) ─────────────────────────────────────────────
-const resultsQueue = new Queue('results', {
+const { getEffectiveSandboxMode } = require('../services/dockerManager');
+const {
   connection,
-  defaultJobOptions: {
-    removeOnComplete: { count: 500 },
-    removeOnFail:     { count: 200 },
-  },
-});
+  resultsQueue,
+  submissionsPersistQueue,
+} = require('./queues');
 
-resultsQueue.on('error', (err) => {
-  console.error('[worker] results queue error:', err.message);
-});
+// Fail fast on startup if REQUIRE_DOCKER=true and Docker daemon is unavailable
+getEffectiveSandboxMode()
+  .then((mode) => console.log(`[worker] Sandbox mode initialized: ${mode}`))
+  .catch((err) => {
+    console.error('[worker] FATAL:', err.message);
+    process.exit(1);
+  });
 
-// ── Submissions worker ────────────────────────────────────────────────────────
+// ── Submissions worker (Pure Compiler Compute) ────────────────────────────────
 /**
- * Processes jobs from the "submissions" BullMQ queue.
+ * Processes compilation jobs from the "submissions" BullMQ queue.
+ * Compiler strictly compiles and judges — it has ZERO database access.
  *
- * Expected job.data shape:
- * {
- *   jobId:     string,
- *   userId:    string,
- *   roomId:    string,
- *   language:  string,
- *   code:      string,
- *   problemId: string,
- * }
- *
- * Result pushed to "results" queue:
- * {
- *   jobId, userId, roomId,
- *   status, testsPassed, totalTests, executionTime
- * }
+ * Upon completion, it broadcasts to TWO queues:
+ * 1. "results" -> Realtime_Server -> Client WebSocket for instant UI feedback.
+ * 2. "submissions-persist" -> Code_Duel_B -> Firestore DB for authoritative persistence.
  */
 const submissionsWorker = new Worker(
   'submissions',
   async (job) => {
-    const { jobId, userId, roomId, language, code, problemId } = job.data;
+    const {
+      jobId = job.id,
+      userId,
+      roomId = null,
+      matchId = null,
+      language = 'cpp',
+      code,
+      problemId,
+      matchType = 'public',
+      submitCount = 1,
+    } = job.data;
 
     console.log(
       `\n[worker] 📥 Job received — jobId=${jobId} userId=${userId} ` +
@@ -72,21 +49,37 @@ const submissionsWorker = new Worker(
     let judgeResult;
 
     try {
-      // Delegate entirely to the existing judgeCode service — no logic changed
+      // Delegate entirely to judgeCode service (pure sandboxed compilation)
       judgeResult = await judgeCode(problemId, code, language);
     } catch (err) {
       console.error(`[worker] ❌ judgeCode threw for jobId=${jobId}:`, err.message);
 
-      // Push an error result so the player always gets a response
-      await resultsQueue.add('result', {
-        jobId,
-        userId,
-        roomId,
-        status:        'internal_error',
-        testsPassed:   0,
-        totalTests:    0,
-        executionTime: Date.now() - startTime,
-      });
+      // Push error result to UI queue so duel player receives immediate failure notification
+      if (roomId) {
+        try {
+          await resultsQueue.add('result', {
+            jobId,
+            userId,
+            roomId,
+            problemId,
+            language,
+            code,
+            matchType,
+            submitCount,
+            status:        'internal_error',
+            verdict:       'Internal Error',
+            compileError:  err.message,
+            success:       false,
+            passed:        0,
+            total:         0,
+            testsPassed:   0,
+            totalTests:    0,
+            executionTime: Date.now() - startTime,
+          });
+        } catch (queueErr) {
+          console.error(`[worker] Failed to enqueue internal_error to resultsQueue:`, queueErr.message);
+        }
+      }
       throw err; // re-throw so BullMQ marks the job as failed / retries
     }
 
@@ -94,35 +87,98 @@ const submissionsWorker = new Worker(
 
     // Map judgeCode's verdict string to a normalised status token
     const statusMap = {
-      'Accepted':       'accepted',
-      'Wrong Answer':   'wrong_answer',
-      'Time Limit Exceeded': 'tle',
-      'Runtime Error':  'runtime_error',
-      'Compile Error':  'compile_error',
+      'Accepted':               'accepted',
+      'Wrong Answer':           'wrong_answer',
+      'Time Limit Exceeded':    'tle',
+      'Runtime Error':          'runtime_error',
+      'Compile Error':          'compile_error',
+      'Output Limit Exceeded':  'ole',
     };
     const status = statusMap[judgeResult.verdict] ?? 'unknown';
 
-    const resultPayload = {
+    // 1. Lightweight UI payload for Realtime_Server & HTTP job result
+    const uiPayload = {
       jobId,
       userId,
       roomId,
+      problemId,
+      language,
+      code,
+      matchType,
+      submitCount,
       status,
-      testsPassed:   judgeResult.passed  ?? 0,
-      totalTests:    judgeResult.total   ?? 0,
+      verdict:       judgeResult.verdict,
+      compileError:  judgeResult.compileError || null,
+      success:       Boolean(judgeResult.success),
+      passed:        judgeResult.passed ?? 0,
+      total:         judgeResult.total  ?? 0,
+      testsPassed:   judgeResult.passed ?? 0,
+      totalTests:    judgeResult.total  ?? 0,
       executionTime,
     };
 
-    await resultsQueue.add('result', resultPayload, { jobId });
+    // 2. Detailed persistence payload for Backend API (Code_Duel_B)
+    const persistPayload = {
+      jobId,
+      userId,
+      roomId,
+      matchId:       matchId || roomId,
+      matchType,
+      code,
+      language,
+      problemId,
+      verdict:       judgeResult.verdict,
+      status,
+      passed:        judgeResult.passed ?? 0,
+      total:         judgeResult.total  ?? 0,
+      submitCount,
+      executionTime,
+      compileError:  judgeResult.compileError || null,
+    };
+
+    let persisted = true;
+    const queueTasks = [];
+
+    if (roomId) {
+      queueTasks.push(
+        resultsQueue.add('result', uiPayload, { jobId }).catch((err) => {
+          console.error(`[worker] resultsQueue.add failed for jobId=${jobId}:`, err.message);
+        })
+      );
+    }
+
+    if (userId) {
+      queueTasks.push(
+        submissionsPersistQueue
+          .add('persist', persistPayload, { jobId: `persist-${jobId}` })
+          .catch((err) => {
+            persisted = false;
+            console.error(`[worker] submissionsPersistQueue.add failed for jobId=${jobId}:`, err.message);
+          })
+      );
+    } else {
+      persisted = false;
+    }
+
+    await Promise.all(queueTasks);
+
+    const returnValue = {
+      ...uiPayload,
+      persisted,
+      ...(persisted ? {} : { warning: 'Submission judged, but queuing history persistence failed.' }),
+    };
 
     console.log(
       `[worker] ✅ Done — jobId=${jobId} status=${status} ` +
-      `passed=${resultPayload.testsPassed}/${resultPayload.totalTests} ` +
-      `time=${executionTime}ms`
+      `passed=${uiPayload.testsPassed}/${uiPayload.totalTests} ` +
+      `time=${executionTime}ms persisted=${persisted}`
     );
+
+    return returnValue;
   },
   {
     connection,
-    concurrency: 2, // limit parallel compilations to avoid CPU contention
+    concurrency: Number(process.env.WORKER_CONCURRENCY) || 2, // limit parallel compilations to avoid CPU contention
   }
 );
 
@@ -134,6 +190,10 @@ submissionsWorker.on('error', (err) => {
   console.error('[worker] Worker error:', err.message);
 });
 
-console.log('[worker] 🚀 Listening on "submissions" queue (concurrency=2)');
+async function closeWorker() {
+  await submissionsWorker.close();
+}
 
-module.exports = { submissionsWorker, resultsQueue };
+console.log(`[worker] 🚀 Listening on "submissions" queue (concurrency=${Number(process.env.WORKER_CONCURRENCY) || 2})`);
+
+module.exports = { submissionsWorker, resultsQueue, submissionsPersistQueue, closeWorker };

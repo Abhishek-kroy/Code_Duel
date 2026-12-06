@@ -5,6 +5,54 @@ const { FieldValue } = require("firebase-admin/firestore");
 const { authenticateToken } = require("../middlewares/auth");
 const { createRateLimiter } = require("../middlewares/rateLimiter");
 
+let redisClient = null;
+try {
+  redisClient = require("../redis/client");
+} catch (_) {}
+
+const LEADERBOARD_CACHE_KEY = "leaderboard:top20";
+const LEADERBOARD_ZSET_KEY  = "leaderboard:elo";
+const LEADERBOARD_LOCK_KEY  = "leaderboard:hydrating";
+const LEADERBOARD_TTL_SEC   = Number(process.env.LEADERBOARD_CACHE_TTL_SEC) || 30;
+
+function formatLeaderboardRow(doc, rank) {
+  const data = doc.data();
+  return {
+    rank,
+    uid: doc.id,
+    displayName: data.displayName || data.email?.split("@")[0] || "Anonymous",
+    username: data.username || null,
+    rating: data.rating ?? 1000,
+    photoURL: data.photoURL || null,
+    matchesWonPublic: data.matchesWonPublic ?? 0,
+    matchesPlayedPublic: data.matchesPlayedPublic ?? 0,
+  };
+}
+
+async function fetchTop20FromFirestore() {
+  const snap = await db.collection("users")
+    .orderBy("rating", "desc")
+    .limit(20)
+    .get();
+  return snap.docs.map((doc, idx) => formatLeaderboardRow(doc, idx + 1));
+}
+
+async function invalidateLeaderboardCache(ratingUpdates = []) {
+  if (!redisClient) return;
+  try {
+    const pipeline = redisClient.pipeline();
+    pipeline.del(LEADERBOARD_CACHE_KEY);
+    for (const { uid, rating } of ratingUpdates) {
+      if (uid && rating != null) {
+        pipeline.zadd(LEADERBOARD_ZSET_KEY, Number(rating), uid);
+      }
+    }
+    await pipeline.exec();
+  } catch (err) {
+    console.warn("[leaderboardCache] Invalidation warning:", err.message);
+  }
+}
+
 // Auth-sensitive rate limiters
 const initRateLimiter = createRateLimiter({
   windowMs: Number(process.env.RATE_LIMIT_INIT_WINDOW_MS) || 60 * 1000,
@@ -101,6 +149,7 @@ router.post("/init", initRateLimiter, authenticateToken, async (req, res) => {
         };
 
         await ref.set(newUser);
+        await invalidateLeaderboardCache([{ uid, rating: newUser.rating }]);
         console.log(`[users/init] Created user document for ${uid} (username: ${username})`);
 
         return res.status(201).json({ created: true, user: newUser });
@@ -193,6 +242,7 @@ router.patch("/profile", authenticateToken, async (req, res) => {
 
     try {
         await db.collection("users").doc(uid).update(updates);
+        await invalidateLeaderboardCache();
         console.log(`[PATCH /api/users/profile] uid=${uid} updated:`, Object.keys(updates).join(', '));
         return res.status(200).json({ success: true, updated: updates });
     } catch (err) {
@@ -204,30 +254,82 @@ router.patch("/profile", authenticateToken, async (req, res) => {
 /**
  * GET /api/users/leaderboard
  * Returns top 20 users sorted by ELO rating descending.
+ * Uses Redis cache (leaderboard:top20) + distributed stampede lock (SET NX EX)
+ * and hydrates leaderboard:elo ZSET.
  */
-router.get("/leaderboard", async (req, res) => {
+router.get("/leaderboard", async (_req, res) => {
     try {
-        const snap = await db.collection("users")
-            .orderBy("rating", "desc")
-            .limit(20)
-            .get();
-        
-        const leaderboard = snap.docs.map((doc, idx) => {
-            const data = doc.data();
-            return {
-                rank: idx + 1,
-                uid: doc.id,
-                displayName: data.displayName || data.email?.split("@")[0] || "Anonymous",
-                username: data.username || null,
-                rating: data.rating ?? 1000,
-                photoURL: data.photoURL || null,
-                matchesWonPublic: data.matchesWonPublic ?? 0,
-                matchesPlayedPublic: data.matchesPlayedPublic ?? 0,
-            };
-        });
+        // 1. Fast path: Redis cache hit
+        if (redisClient) {
+            const cached = await redisClient.get(LEADERBOARD_CACHE_KEY).catch(() => null);
+            if (cached) {
+                return res.status(200).json(JSON.parse(cached));
+            }
+
+            // 2. Cache miss: acquire distributed stampede lock (SET NX EX 15)
+            const lockAcquired = await redisClient
+                .set(LEADERBOARD_LOCK_KEY, "1", "EX", 15, "NX")
+                .catch(() => null);
+
+            if (lockAcquired === "OK") {
+                try {
+                    const leaderboard = await fetchTop20FromFirestore();
+                    const pipeline = redisClient.pipeline();
+                    pipeline.set(LEADERBOARD_CACHE_KEY, JSON.stringify(leaderboard), "EX", LEADERBOARD_TTL_SEC);
+                    for (const row of leaderboard) {
+                        pipeline.zadd(LEADERBOARD_ZSET_KEY, Number(row.rating), row.uid);
+                    }
+                    await pipeline.exec().catch(() => {});
+                    return res.status(200).json(leaderboard);
+                } finally {
+                    await redisClient.del(LEADERBOARD_LOCK_KEY).catch(() => {});
+                }
+            }
+
+            // Another instance/request holds the hydration lock — wait briefly & retry cache
+            await new Promise((r) => setTimeout(r, 120));
+            const retried = await redisClient.get(LEADERBOARD_CACHE_KEY).catch(() => null);
+            if (retried) {
+                return res.status(200).json(JSON.parse(retried));
+            }
+        }
+
+        // Fallback direct Firestore read if Redis unavailable or lock still busy
+        const leaderboard = await fetchTop20FromFirestore();
         return res.status(200).json(leaderboard);
     } catch (err) {
         console.error("[GET /api/users/leaderboard] Error:", err.message);
+        return res.status(500).json({ error: "Internal server error", message: err.message });
+    }
+});
+
+/**
+ * GET /api/users/leaderboard/rank/:uid
+ * Returns user's global rank from Redis ZSET (O(log N)) with Firestore fallback.
+ */
+router.get("/leaderboard/rank/:uid", async (req, res) => {
+    const { uid } = req.params;
+    try {
+        if (redisClient) {
+            const zrank = await redisClient.zrevrank(LEADERBOARD_ZSET_KEY, uid).catch(() => null);
+            if (zrank !== null && zrank !== undefined) {
+                const total = await redisClient.zcard(LEADERBOARD_ZSET_KEY).catch(() => null);
+                return res.status(200).json({ uid, rank: zrank + 1, totalPlayers: total, source: "redis-zset" });
+            }
+        }
+        const userSnap = await db.collection("users").doc(uid).get();
+        if (!userSnap.exists) {
+            return res.status(404).json({ error: "User not found" });
+        }
+        const rating = userSnap.data().rating ?? 1000;
+        const higherSnap = await db.collection("users").where("rating", ">", rating).count().get();
+        const rank = (higherSnap.data().count ?? 0) + 1;
+        if (redisClient) {
+            await redisClient.zadd(LEADERBOARD_ZSET_KEY, rating, uid).catch(() => {});
+        }
+        return res.status(200).json({ uid, rank, source: "firestore" });
+    } catch (err) {
+        console.error(`[GET /api/users/leaderboard/rank/${uid}] Error:`, err.message);
         return res.status(500).json({ error: "Internal server error", message: err.message });
     }
 });
@@ -606,6 +708,15 @@ router.post("/update-ratings-internal", internalAuth, async (req, res) => {
     }
 
     await batch.commit();
+
+    if (isPublic && !isDraw) {
+      await invalidateLeaderboardCache([
+        { uid: winnerId, rating: newWinnerRating },
+        { uid: loserId, rating: newLoserRating },
+      ]);
+    } else if (isPublic) {
+      await invalidateLeaderboardCache();
+    }
 
     console.log(
       `[POST /api/users/update-ratings-internal] roomId=${roomId} matchType=${matchType} isDraw=${isDraw} — ` +

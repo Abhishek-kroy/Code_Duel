@@ -4,37 +4,67 @@ const express = require('express');
 const { Server } = require('socket.io');
 const redisClient = require('../redis/client');
 const { registerSocketHandlers } = require('./socket');
+const { createSocketAuthMiddleware } = require('./middlewares/socketAuth');
 const { startMatchmaker, stopMatchmaker } = require('./matchmaker');
 const { startResultWorker } = require('./queue/resultWorker');
 const { eloWorker }         = require('./queue/eloWorker');
 const { startDisconnectWorker } = require('./queue/disconnectWorker');
 
+const HEALTH_TIMEOUT_MS = Number(process.env.HEALTH_CHECK_TIMEOUT_MS) || 2000;
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
+
 const app = express();
+app.set('trust proxy', 1);
 const server = http.createServer(app);
 
 const PORT = process.env.PORT || 3001;
 
 const configuredOrigins = process.env.CORS_ORIGINS
-  ? process.env.CORS_ORIGINS.split(",")
+  ? process.env.CORS_ORIGINS.split(',').map((o) => o.trim()).filter(Boolean)
   : [];
 const corsOrigins = [
-  "http://localhost:5173",
-  "http://localhost:3000",
-  "https://code-duel-f.vercel.app",
-  "https://cod3duel.netlify.app",
-  ...configuredOrigins
+  'http://localhost:5173',
+  'http://localhost:3000',
+  'https://code-duel-f.vercel.app',
+  'https://cod3duel.netlify.app',
+  ...configuredOrigins,
 ];
 
 const corsOptions = {
   origin: corsOrigins,
-  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
+  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  allowedHeaders: ['Content-Type', 'Authorization'],
   credentials: true,
 };
 
 const io = new Server(server, {
   cors: corsOptions,
+  maxHttpBufferSize: Number(process.env.SOCKET_MAX_HTTP_BUFFER_BYTES) || 128 * 1024,
+  pingInterval: 25_000,
+  pingTimeout: 20_000,
 });
+
+// Optional multi-instance horizontal scaling via @socket.io/redis-adapter
+let adapterPubClient = null;
+let adapterSubClient = null;
+if (process.env.ENABLE_REDIS_ADAPTER === 'true') {
+  try {
+    const { createAdapter } = require('@socket.io/redis-adapter');
+    adapterPubClient = redisClient.duplicate();
+    adapterSubClient = redisClient.duplicate();
+    io.adapter(createAdapter(adapterPubClient, adapterSubClient));
+    console.log('[socket] Enabled @socket.io/redis-adapter for multi-instance rooms');
+  } catch (err) {
+    console.warn('[socket] ENABLE_REDIS_ADAPTER=true but @socket.io/redis-adapter unavailable:', err.message);
+  }
+}
 
 // ── Health check ──────────────────────────────────────────────────────────────
 app.get('/health', async (_req, res) => {
@@ -45,12 +75,13 @@ app.get('/health', async (_req, res) => {
     services: {},
   };
 
-  // Redis ping
+  // Redis ping raced against short timeout
   try {
-    const pong = await redisClient.ping();
+    const pong = await withTimeout(redisClient.ping(), HEALTH_TIMEOUT_MS, 'Redis ping');
     health.services.redis = pong === 'PONG' ? 'CONNECTED' : 'DEGRADED';
+    if (pong !== 'PONG') health.status = 'DEGRADED';
   } catch (err) {
-    health.services.redis = 'ERROR';
+    health.services.redis = err.message.includes('timed out') ? 'TIMEOUT' : 'ERROR';
     health.status = 'DEGRADED';
   }
 
@@ -58,7 +89,8 @@ app.get('/health', async (_req, res) => {
   res.status(statusCode).json(health);
 });
 
-// ── Socket.IO ─────────────────────────────────────────────────────────────────
+// ── Socket.IO (Handshake JWT Auth + Handlers) ─────────────────────────────────
+io.use(createSocketAuthMiddleware());
 registerSocketHandlers(io);
 
 // ── Internal HTTP endpoints ────────────────────────────────────────────────────
@@ -75,7 +107,53 @@ const internalAuth = createInternalAuthMiddleware({ redisClient });
  *
  * Body: { roomId, matchId, isDraw, matchType, winnerId, loserId, winnerRating, loserRating }
  */
-const { addMatchResultJob } = require('./queue/producer');
+const { addMatchResultJob, addSubmissionJob } = require('./queue/producer');
+
+/**
+ * POST /api/submissions/queue
+ *
+ * Endpoint allowing frontend or services to enqueue a code submission
+ * into the BullMQ "submissions" queue. The Compiler Server processes it
+ * and routes the result back via the "results" BullMQ queue to resultWorker.
+ */
+app.post('/api/submissions/queue', async (req, res) => {
+  const {
+    jobId,
+    userId,
+    roomId,
+    language = 'cpp',
+    code,
+    problemId,
+    matchType = 'public',
+    submitCount = 1,
+  } = req.body;
+
+  if (!userId || !roomId || !problemId || !code) {
+    return res.status(400).json({
+      error: 'userId, roomId, problemId, and code are required to enqueue a submission',
+    });
+  }
+
+  const id = jobId || `sub_${roomId}_${userId}_${Date.now()}`;
+
+  try {
+    await addSubmissionJob({
+      jobId: id,
+      userId,
+      roomId,
+      language,
+      code,
+      problemId,
+      matchType,
+      submitCount,
+    });
+    console.log(`[POST /api/submissions/queue] Enqueued submission: jobId=${id} userId=${userId}`);
+    return res.status(200).json({ success: true, jobId: id });
+  } catch (err) {
+    console.error('[POST /api/submissions/queue] Queue error:', err.message);
+    return res.status(500).json({ error: err.message });
+  }
+});
 
 app.post('/internal/match-result', internalAuth, async (req, res) => {
   const {
@@ -142,8 +220,12 @@ async function start() {
 
     // 4. Stop accepting HTTP connections and wait for in-flight requests
     server.close(async () => {
-      // 5. Disconnect shared ioredis client
-      await redisClient.quit().catch(() => {});
+      // 5. Disconnect Redis clients
+      await Promise.allSettled([
+        redisClient.quit(),
+        adapterPubClient ? adapterPubClient.quit() : Promise.resolve(),
+        adapterSubClient ? adapterSubClient.quit() : Promise.resolve(),
+      ]);
       console.log('[server] clean exit');
       clearTimeout(forceExit);
       process.exit(0);

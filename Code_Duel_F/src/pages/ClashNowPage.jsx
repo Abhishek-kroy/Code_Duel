@@ -1,7 +1,7 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { io } from 'socket.io-client';
+import { useSocketContext } from '../context/SocketContext';
 import { collection, query, where, getDocs } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import Navbar from '../components/Navbar';
@@ -9,11 +9,10 @@ import Footer from '../components/Footer';
 import {
   ArrowLeft, Home, Sword, Lock, Users, Loader2, Sparkles,
   Check, Radio, Shield, Plus, Hash, X, Zap, Wifi, WifiOff,
-  AlertCircle, UserCheck, Swords
+  AlertCircle, UserCheck
 } from 'lucide-react';
 
-const REALTIME_URL = import.meta.env.VITE_REALTIME_URL || 'http://localhost:3001';
-const API_BASE     = import.meta.env.VITE_API_URL      || 'http://localhost:4000';
+const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
 
 const PHASE = {
   IDLE:       'idle',
@@ -61,68 +60,22 @@ function ElapsedTimer({ running }) {
   return <span className="font-mono tabular-nums">{m}:{s}</span>;
 }
 
-// ── Incoming Challenge Popup ─────────────────────────────────────────────────
-function ChallengePopup({ challenge, onAccept, onDecline }) {
-  if (!challenge) return null;
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
-      <div
-        className="rounded-2xl p-6 max-w-sm w-full relative animate-scale-up"
-        style={{
-          background: 'linear-gradient(135deg, rgba(21,26,34,0.98), rgba(11,12,16,0.99))',
-          border: '1px solid rgba(0,229,255,0.4)',
-          boxShadow: '0 0 60px rgba(0,229,255,0.12), 0 20px 60px rgba(0,0,0,0.8)'
-        }}
-      >
-        {/* Glow */}
-        <div className="absolute -top-px left-1/4 right-1/4 h-px bg-gradient-to-r from-transparent via-cyan-400/60 to-transparent" />
-
-        <div className="flex items-center gap-3 mb-4">
-          <div className="w-12 h-12 rounded-xl bg-cyan-500/10 border border-cyan-500/30 flex items-center justify-center">
-            <Swords size={20} className="text-cyan-400" />
-          </div>
-          <div>
-            <p className="text-xs font-black uppercase tracking-wider text-cyan-400">Challenge Incoming!</p>
-            <p className="text-sm font-black text-white mt-0.5">{challenge.fromDisplayName}</p>
-          </div>
-        </div>
-
-        <p className="text-xs text-white/50 mb-1 font-mono">Room Code:</p>
-        <div className="mb-5 px-4 py-3 rounded-xl bg-cyan-500/5 border border-cyan-500/20 text-center">
-          <span className="text-xl font-black text-white tracking-[0.3em] font-mono">{challenge.roomCode}</span>
-        </div>
-
-        <div className="flex gap-2">
-          <button
-            onClick={onAccept}
-            className="flex-1 py-3 rounded-xl text-xs font-black uppercase tracking-wider text-black bg-cyan-400 hover:bg-cyan-300 transition-all cursor-pointer"
-          >
-            <Check size={13} className="inline mr-1.5" />
-            Accept & Join
-          </button>
-          <button
-            onClick={onDecline}
-            className="flex-1 py-3 rounded-xl text-xs font-black uppercase tracking-wider text-red-400 border border-red-500/25 bg-red-500/5 hover:bg-red-500/10 transition-all cursor-pointer"
-          >
-            <X size={13} className="inline mr-1.5" />
-            Decline
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export default function ClashNowPage() {
   const navigate  = useNavigate();
   const { user }  = useAuth();
-  const socketRef = useRef(null);
+  const {
+    socket,
+    socketRef,
+    connected,
+    connectError,
+    onlineUsers,
+    refreshOnlineFriends,
+  } = useSocketContext();
 
   // Tab state: 'public' | 'private'
   const [activeTab, setActiveTab] = useState('public');
 
   // Connection
-  const [connected, setConnected] = useState(false);
   const [userProfile, setUserProfile] = useState(null);
 
   // Matchmaking
@@ -139,13 +92,9 @@ export default function ClashNowPage() {
 
   // Friends (for private match section)
   const [friends,        setFriends]        = useState([]);
-  const [onlineUsers,    setOnlineUsers]     = useState(new Set()); // set of online userIds
   const [activeRooms,    setActiveRooms]     = useState({}); // uid → roomId if in match
   const [loadingFriends, setLoadingFriends]  = useState(false);
   const [challengingFriendId, setChallengingFriendId] = useState(null);
-
-  // Incoming challenge
-  const [incomingChallenge, setIncomingChallenge] = useState(null);
 
   // Toast
   const [toast, setToast] = useState({ type: '', text: '', code: '' });
@@ -220,57 +169,64 @@ export default function ClashNowPage() {
     } catch { /* silent */ }
   };
 
-  // ─── Socket Lifecycle ───────────────────────────────────────────────────────
+  // ─── Shared Socket Listeners & Online Presence Sync ─────────────────────────
   useEffect(() => {
-    if (!user) return;
+    if (!connected && connectError) {
+      setMmPhase((p) => (p === PHASE.QUEUED ? PHASE.ERROR : p));
+      setMmError(`Socket connection error: ${connectError}`);
+    } else if (!connected) {
+      setMmPhase((p) => (p === PHASE.QUEUED ? PHASE.IDLE : p));
+    }
+  }, [connected, connectError]);
 
-    const socket = io(REALTIME_URL, {
-      transports: ['websocket'],
-      reconnectionAttempts: 5
-    });
-    socketRef.current = socket;
+  useEffect(() => {
+    if (!socket) return;
 
-    socket.on('connect', () => {
-      setConnected(true);
-      socket.emit('register', user.uid);
-    });
-
-    socket.on('disconnect', () => {
-      setConnected(false);
-      setMmPhase(p => p === PHASE.QUEUED ? PHASE.IDLE : p);
-    });
-
-    socket.on('connect_error', err => {
-      setConnected(false);
-      setMmPhase(PHASE.ERROR);
-      setMmError(`Socket connection error: ${err.message}`);
-    });
-
-    socket.on('queue-stats', ({ size }) => setQueueSize(size));
-
-    socket.on('match-found', ({ opponentId, roomId }) => {
+    const onQueueStats = ({ size }) => setQueueSize(size);
+    const onMatchFound = ({ opponentId, roomId }) => {
       setMatchInfo({ opponentId, roomId });
       setMmPhase(PHASE.MATCHED);
       setTimeout(() => {
         navigate(`/duel/${roomId}`, { state: { fromMatchmaking: true, opponentId } });
       }, 2200);
-    });
-
-    // Listen for incoming challenge
-    socket.on('challenge-received', (data) => {
-      setIncomingChallenge(data);
-    });
-
-    // Listen for challenge declined notification
-    socket.on('challenge-declined', ({ byDisplayName }) => {
+    };
+    const onChallengeSent = ({ delivered }) => {
+      setChallengingFriendId(null);
+      showToast(
+        'success',
+        delivered
+          ? 'Challenge sent! Waiting for your friend to accept.'
+          : 'Challenge queued (2m expiry). Your friend will see it when online.'
+      );
+    };
+    const onChallengeAccepted = () => {
+      setChallengingFriendId(null);
+    };
+    const onChallengeDeclined = ({ byDisplayName }) => {
+      setChallengingFriendId(null);
       showToast('error', `${byDisplayName} declined your challenge.`);
-    });
+    };
+    const onChallengeError = ({ message }) => {
+      setChallengingFriendId(null);
+      showToast('error', message || 'Challenge failed.');
+    };
+
+    socket.on('queue-stats', onQueueStats);
+    socket.on('match-found', onMatchFound);
+    socket.on('challenge-sent', onChallengeSent);
+    socket.on('challenge-accepted', onChallengeAccepted);
+    socket.on('challenge-declined', onChallengeDeclined);
+    socket.on('challenge-error', onChallengeError);
 
     return () => {
-      socket.disconnect();
-      socketRef.current = null;
+      socket.off('queue-stats', onQueueStats);
+      socket.off('match-found', onMatchFound);
+      socket.off('challenge-sent', onChallengeSent);
+      socket.off('challenge-accepted', onChallengeAccepted);
+      socket.off('challenge-declined', onChallengeDeclined);
+      socket.off('challenge-error', onChallengeError);
     };
-  }, [user, navigate]);
+  }, [socket, navigate]);
 
   // ─── Initial Load ───────────────────────────────────────────────────────────
   useEffect(() => {
@@ -282,8 +238,11 @@ export default function ClashNowPage() {
   useEffect(() => {
     if (friends.length > 0) {
       checkFriendsInMatches(friends);
+      if (connected) {
+        refreshOnlineFriends(friends.map((f) => f.uid));
+      }
     }
-  }, [friends]);
+  }, [friends, connected, refreshOnlineFriends]);
 
   // ─── Action Handlers ────────────────────────────────────────────────────────
   const joinQueue = () => {
@@ -334,7 +293,7 @@ export default function ClashNowPage() {
       const res = await fetch(`${API_BASE}/api/rooms/join`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ roomCode: roomCode.trim() })
+        body: JSON.stringify({ roomCode: roomCode.trim().toUpperCase() })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Room not found.');
@@ -346,73 +305,19 @@ export default function ClashNowPage() {
     }
   };
 
-  // Challenge a friend: create room → send socket challenge → navigate to room
-  const challengeFriend = async (friend) => {
+  // Lazy challenge: emit ephemeral invite first; room is created only when friend accepts
+  const challengeFriend = (friend) => {
+    if (!socketRef.current?.connected) {
+      showToast('error', 'Socket disconnected. Is the Realtime Server running?');
+      return;
+    }
     setChallengingFriendId(friend.uid);
-    try {
-      const tok = await user.getIdToken();
-      const res = await fetch(`${API_BASE}/api/rooms/create`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` }
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to initialize match');
-
-      const { roomCode: code, roomId } = data;
-
-      // Send socket challenge to friend
-      if (socketRef.current?.connected) {
-        socketRef.current.emit('send-challenge', {
-          fromUserId: user.uid,
-          fromDisplayName: userProfile?.displayName || user.displayName || 'A friend',
-          fromPhotoURL: userProfile?.photoURL || user.photoURL || null,
-          toUserId: friend.uid,
-          roomCode: code,
-          roomId,
-        });
-      }
-
-      showToast('success', `Challenge sent to ${friend.displayName}! You've been moved to the lobby.`, code);
-      // Navigate challenger to the room
-      navigate(`/room/${roomId}`);
-    } catch (err) {
-      showToast('error', 'Could not start friend challenge: ' + err.message);
-    } finally {
-      setChallengingFriendId(null);
-    }
-  };
-
-  // Accept incoming challenge
-  const acceptChallenge = async () => {
-    if (!incomingChallenge) return;
-    const { roomCode: code, roomId } = incomingChallenge;
-    setIncomingChallenge(null);
-    try {
-      const tok = await user.getIdToken();
-      const res = await fetch(`${API_BASE}/api/rooms/join`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-        body: JSON.stringify({ roomCode: code })
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Room not found.');
-      navigate(`/room/${data.roomId || roomId}`);
-    } catch (err) {
-      showToast('error', 'Could not join challenge room: ' + err.message);
-    }
-  };
-
-  // Decline incoming challenge
-  const declineChallenge = () => {
-    if (!incomingChallenge) return;
-    if (socketRef.current?.connected) {
-      socketRef.current.emit('decline-challenge', {
-        fromUserId: incomingChallenge.fromUserId,
-        toUserId: user.uid,
-        toDisplayName: userProfile?.displayName || user.displayName || 'Your friend',
-      });
-    }
-    setIncomingChallenge(null);
+    socketRef.current.emit('send-challenge', {
+      fromUserId: user.uid,
+      fromDisplayName: userProfile?.displayName || user.displayName || 'A friend',
+      fromPhotoURL: userProfile?.photoURL || user.photoURL || null,
+      toUserId: friend.uid,
+    });
   };
 
   // ─── Sort friends: online first, then in-match, then offline ───────────────
@@ -440,15 +345,6 @@ export default function ClashNowPage() {
         <div className="orb w-[500px] h-[500px] bg-[#00E5FF] opacity-[0.02] bottom-0 right-0 animate-pulse" />
         <div className="grid-bg" />
       </div>
-
-      {/* Incoming Challenge Popup */}
-      {incomingChallenge && (
-        <ChallengePopup
-          challenge={incomingChallenge}
-          onAccept={acceptChallenge}
-          onDecline={declineChallenge}
-        />
-      )}
 
       <Navbar />
 
@@ -688,7 +584,7 @@ export default function ClashNowPage() {
                     <input
                       type="text"
                       value={roomCode}
-                      onChange={e => setRoomCode(e.target.value)}
+                      onChange={e => setRoomCode(e.target.value.toUpperCase())}
                       placeholder="Enter room code"
                       maxLength={6}
                       disabled={joiningRoom || creatingRoom}

@@ -1,365 +1,176 @@
 require("dotenv").config();
 
-const redisClient = require("./redis/client");
-
 const express = require("express");
 const cors = require("cors");
-const fs = require("fs");
 
-// Initialise Firebase Admin first (all other services depend on it)
+const redisClient = require("./redis/client");
+// Initialise Firebase Admin early so route handlers and services share the instance
 const { db } = require("./services/firebaseAdmin");
+const { getEffectiveSandboxMode } = require("./services/dockerManager");
+const { closeQueues } = require("./src/queues");
 
-const judgeCode      = require("./services/judgeCode");
-const runCode        = require("./services/runCode");
-const { getLanguageConfig } = require("./services/languageConfig");
-const saveSubmission = require("./services/saveSubmission");
-const { authenticateToken } = require("./services/auth");
-const { createRateLimiter } = require("./middlewares/rateLimiter");
+const submitRouter = require("./routes/submit");
+const runRouter    = require("./routes/run");
 
-// Rate limiters for execution endpoints (configurable via env vars)
-const submitRateLimiter = createRateLimiter({
-    windowMs: Number(process.env.RATE_LIMIT_SUBMIT_WINDOW_MS) || 3000,
-    max: Number(process.env.RATE_LIMIT_SUBMIT_MAX) || 1,
-    prefix: "rl:submit:",
-    message: "Submission rate limit reached. Please wait before submitting again.",
-});
+const HEALTH_TIMEOUT_MS   = Number(process.env.HEALTH_CHECK_TIMEOUT_MS)   || 2000;
+const SHUTDOWN_TIMEOUT_MS = Number(process.env.GRACEFUL_SHUTDOWN_TIMEOUT_MS) || 10_000;
 
-const runRateLimiter = createRateLimiter({
-    windowMs: Number(process.env.RATE_LIMIT_RUN_WINDOW_MS) || 2000,
-    max: Number(process.env.RATE_LIMIT_RUN_MAX) || 1,
-    prefix: "rl:run:",
-    message: "Run rate limit reached. Please wait before running tests again.",
-});
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeoutPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => clearTimeout(timer));
+}
 
 const app = express();
 
+// Trust the first reverse-proxy hop (e.g. Render / Nginx / Cloudflare) so req.ip
+// reflects the real client IP rather than the proxy's address.
+app.set("trust proxy", 1);
+
 const configuredOrigins = process.env.CORS_ORIGINS
-    ? process.env.CORS_ORIGINS.split(",").map(o => o.trim())
-    : [];
+  ? process.env.CORS_ORIGINS.split(",").map((o) => o.trim()).filter(Boolean)
+  : [];
+
 const corsOrigins = [
-    "http://localhost:5173",
-    "http://localhost:5174",
-    "http://localhost:5175",
-    "http://localhost:3001",
-    "https://code-duel-f.vercel.app",
-    "https://cod3duel.netlify.app",
-    ...configuredOrigins,
+  "http://localhost:5173",
+  "http://localhost:5174",
+  "http://localhost:5175",
+  "http://localhost:3001",
+  "https://code-duel-f.vercel.app",
+  "https://cod3duel.netlify.app",
+  ...configuredOrigins,
 ];
 
 const corsOptions = {
-    origin: corsOrigins,
-    methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-    credentials: true,
+  origin: corsOrigins,
+  methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization"],
+  credentials: true,
 };
 
-// Handle OPTIONS preflight for all routes — cors() handles this automatically
 app.use(cors(corsOptions));
+app.use(express.json({ limit: "64kb" }));
 
-app.use(express.json());
-
-app.get("/", (req, res) => {
-    res.send("Compiler Server Running");
+app.get("/", (_req, res) => {
+  res.send("Compiler Server Running");
 });
 
 /* ─────────────────────────────────────────
    GET /health
-   Checks Redis + Firebase connectivity.
+   Checks Redis (timeout-guarded) + Firebase + Sandbox mode.
    Returns 200 UP, or 503 DEGRADED/DOWN.
 ───────────────────────────────────────── */
 app.get("/health", async (_req, res) => {
-    const health = {
-        status: "UP",
-        timestamp: new Date().toISOString(),
-        uptime: Math.floor(process.uptime()),
-        services: {},
-    };
+  const health = {
+    status: "UP",
+    timestamp: new Date().toISOString(),
+    uptime: Math.floor(process.uptime()),
+    services: {},
+  };
 
-    // 1. Redis ping
-    try {
-        const pong = await redisClient.ping();
-        health.services.redis = pong === "PONG" ? "CONNECTED" : "DEGRADED";
-        if (pong !== "PONG") health.status = "DEGRADED";
-    } catch (err) {
-        health.services.redis = "ERROR";
-        health.status = "DEGRADED";
-    }
+  // 1. Redis ping raced against a short timeout so /health never hangs
+  try {
+    const pong = await withTimeout(redisClient.ping(), HEALTH_TIMEOUT_MS, "Redis ping");
+    health.services.redis = pong === "PONG" ? "CONNECTED" : "DEGRADED";
+    if (pong !== "PONG") health.status = "DEGRADED";
+  } catch (err) {
+    health.services.redis = err.message.includes("timed out") ? "TIMEOUT" : "ERROR";
+    health.status = "DEGRADED";
+  }
 
-    // 2. Firebase / Firestore ping (lightweight read)
-    try {
-        await db.collection("problems").limit(1).get();
-        health.services.firebase = "CONNECTED";
-    } catch (err) {
-        health.services.firebase = "ERROR";
-        health.status = health.status === "UP" ? "DEGRADED" : "DOWN";
-    }
+  // 2. Firebase / Firestore lightweight connectivity check
+  try {
+    await withTimeout(db.collection("problems").limit(1).get(), HEALTH_TIMEOUT_MS + 1000, "Firestore ping");
+    health.services.firebase = "CONNECTED";
+  } catch (err) {
+    health.services.firebase = "ERROR";
+    health.status = health.status === "UP" ? "DEGRADED" : "DOWN";
+  }
 
-    const statusCode = health.status === "UP" ? 200 : 503;
-    res.status(statusCode).json(health);
+  // 3. Sandbox mode check
+  try {
+    health.services.sandboxMode = await getEffectiveSandboxMode();
+  } catch (err) {
+    health.services.sandboxMode = "ERROR";
+    health.status = "DOWN";
+  }
+
+  const statusCode = health.status === "UP" ? 200 : 503;
+  res.status(statusCode).json(health);
 });
 
-function cleanup(dir) {
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (_) {}
+// Execution routes
+app.use(submitRouter);
+app.use(runRouter);
+
+// Return structured JSON on body-parser limit/syntax errors and unexpected errors
+app.use((err, _req, res, _next) => {
+  if (err?.type === "entity.too.large") {
+    return res.status(413).json({
+      success: false,
+      verdict: "Payload Too Large",
+      message: "Request body exceeds the 64kb limit.",
+    });
+  }
+  if (err instanceof SyntaxError && err.status === 400 && "body" in err) {
+    return res.status(400).json({
+      success: false,
+      verdict: "Bad Request",
+      message: "Malformed JSON request body.",
+    });
+  }
+  console.error("❌ [Server] Unhandled error:", err);
+  return res.status(500).json({
+    success: false,
+    verdict: "Internal Error",
+    message: "Internal server error",
+  });
+});
+
+// ── Server & BullMQ Worker Lifecycle ──────────────────────────────────────────
+const PORT = process.env.PORT || 3000;
+const server = process.env.DISABLE_LISTEN === "true"
+  ? null
+  : app.listen(PORT, () => {
+      console.log(`🚀 Compiler server running on port ${PORT}`);
+    });
+
+const workerModule = process.env.RUN_WORKER !== "false" ? require("./src/worker") : null;
+
+let shuttingDown = false;
+async function gracefulShutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n🛑 [Server] Received ${signal}. Starting graceful shutdown...`);
+
+  const forceTimer = setTimeout(() => {
+    console.error(`⚠️ [Server] Graceful shutdown exceeded ${SHUTDOWN_TIMEOUT_MS}ms; forcing exit.`);
+    process.exit(1);
+  }, SHUTDOWN_TIMEOUT_MS);
+  forceTimer.unref();
+
+  if (server) {
+    try {
+      await new Promise((resolve) => server.close(resolve));
+      console.log("   - HTTP server closed.");
+    } catch (err) {
+      console.error("   - Error closing HTTP server:", err.message);
+    }
+  }
+
+  await Promise.allSettled([
+    workerModule?.closeWorker ? workerModule.closeWorker() : Promise.resolve(),
+    closeQueues(),
+    redisClient.status !== "end" ? redisClient.quit() : Promise.resolve(),
+  ]);
+
+  console.log("✅ [Server] Worker, BullMQ queues, and Redis closed. Exiting.");
+  process.exit(0);
 }
 
-/* ─────────────────────────────────────────
-   POST /submit
-   Body: { problemId, code }
-   Response: { success, verdict, passed, total }
-───────────────────────────────────────── */
-app.post("/submit", submitRateLimiter, authenticateToken, async (req, res) => {
-    const { problemId, code, language } = req.body;
-    const userId = req.user.uid;
-    const lang = language || "cpp";
-    console.log(`\n📬 [Submit Route] Received submission request:`);
-    console.log(`   - problemId: "${problemId}"`);
-    console.log(`   - userId:    "${userId}"`);
-    console.log(`   - language:  "${lang}"`);
-    console.log(`   - code length: ${code ? code.length : 0} characters`);
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
 
-    if (!problemId || !code) {
-        console.warn(`⚠️ [Submit Route] Missing problemId or code in request body!`);
-        return res.status(400).json({
-            success: false,
-            verdict: "Bad Request",
-            message: "problemId and code are required",
-        });
-    }
-
-    let result;
-    try {
-        console.log(`⚡ [Submit Route] Forwarding to judgeCode...`);
-        result = await judgeCode(problemId, code, lang);
-        console.log(`✅ [Submit Route] judgeCode finished successfully.`);
-        console.log(`   - Verdict: ${result.verdict}`);
-        console.log(`   - Passed:  ${result.passed} / ${result.total}`);
-    } catch (err) {
-        console.error(`❌ [Submit Route] Error occurred during judgeCode:`, err);
-        return res.status(500).json({
-            success: false,
-            verdict: "Internal Error",
-            message: err.message,
-        });
-    }
-
-    // Persist submission if we have a userId (fire-and-forget — don't block response)
-    if (userId) {
-        console.log(`💾 [Submit Route] Saving submission to database for userId: "${userId}"...`);
-        saveSubmission({
-            userId,
-            problemId,
-            verdict: result.verdict,
-            passed: result.passed,
-            total: result.total,
-        }).then(() => {
-            console.log(`💾 [Submit Route] Submission saved successfully.`);
-        }).catch((err) =>
-            console.error(`❌ [Submit Route] saveSubmission failed:`, err.message)
-        );
-    }
-
-    res.json(result);
-});
-
-/* ─────────────────────────────────────────
-   POST /run
-   Body: { problemId, code }
-
-   Runs the code against SAMPLE (visible) test cases fetched from
-   Firestore (problem_testcases/{problemId}.sampleTestCases).
-   Does NOT use hidden test cases. Does NOT save to DB.
-
-   Response:
-   {
-     success: bool,
-     verdict: string,
-     compileError?: string,        // only on Compile Error
-     results: [
-       {
-         index:    number,
-         input:    string,
-         expected: string,
-         got:      string,
-         passed:   bool,
-         verdict:  string,        // "Accepted" | "Wrong Answer" | "TLE" | "Runtime Error" | "Skipped"
-         time:     string,        // e.g. "47ms"
-       }
-     ]
-   }
-───────────────────────────────────────── */
-app.post("/run", runRateLimiter, authenticateToken, async (req, res) => {
-    const { problemId, code, customInput, language } = req.body;
-    const isCustom = customInput !== undefined && customInput !== null;
-    const lang = language || "cpp";
-    console.log(`\n▶️  [Run Route] problemId="${problemId}" code length=${code?.length ?? 0} isCustom=${isCustom} language=${lang}`);
-
-    if (!problemId || !code) {
-        return res.status(400).json({
-            success: false,
-            verdict: "Bad Request",
-            message: "problemId and code are required",
-        });
-    }
-
-    // 1. Fetch sample test cases from Firestore or build from customInput
-    let sampleTestCases = [];
-    let timeLimit = 2000;
-    try {
-        if (isCustom) {
-            sampleTestCases = [{
-                input: String(customInput).replace(/\\n/g, "\n"),
-                output: "",
-                structuredInput: null,
-            }];
-
-            const probSnap = await db.collection("problems").doc(problemId).get();
-            if (probSnap.exists) {
-                const pd = probSnap.data();
-                if (pd.timeLimit != null) {
-                    timeLimit = pd.timeLimit <= 60 ? pd.timeLimit * 1000 : pd.timeLimit;
-                }
-            }
-        } else {
-            const [tcSnap, probSnap] = await Promise.all([
-                db.collection("problem_testcases").doc(problemId).get(),
-                db.collection("problems").doc(problemId).get(),
-            ]);
-
-            if (!tcSnap.exists) {
-                return res.status(404).json({
-                    success: false,
-                    verdict: "Not Found",
-                    message: `No test cases found for problem "${problemId}"`,
-                });
-            }
-
-            const raw = tcSnap.data().sampleTestCases ?? [];
-            sampleTestCases = raw.map(tc => ({
-                input:  String(tc.input  ?? "").replace(/\\n/g, "\n"),
-                output: String(tc.output ?? "").replace(/\\n/g, "\n"),
-                structuredInput: tc.structuredInput ?? tc.structured_input ?? null,
-            }));
-
-            if (probSnap.exists) {
-                const pd = probSnap.data();
-                if (pd.timeLimit != null) {
-                    timeLimit = pd.timeLimit <= 60 ? pd.timeLimit * 1000 : pd.timeLimit;
-                }
-            }
-
-            if (sampleTestCases.length === 0) {
-                return res.status(404).json({
-                    success: false,
-                    verdict: "Not Found",
-                    message: "No sample test cases configured for this problem.",
-                });
-            }
-        }
-    } catch (err) {
-        console.error("[Run Route] Firestore error:", err.message);
-        return res.status(500).json({
-            success: false,
-            verdict: "Internal Error",
-            message: err.message,
-        });
-    }
-
-    // 2. Compile
-    let compileResult;
-    let spawnCmd;
-    let spawnArgs;
-    try {
-        const { compile, command, args } = getLanguageConfig(lang);
-        compileResult = await compile(code);
-        if (!compileResult.success) {
-            return res.json({
-                success: false,
-                verdict: compileResult.verdict,
-                compileError: compileResult.output,
-                results: [],
-            });
-        }
-        spawnCmd = command(compileResult);
-        spawnArgs = args(compileResult);
-    } catch (err) {
-        return res.status(400).json({
-            success: false,
-            verdict: "Bad Request",
-            message: err.message
-        });
-    }
-
-    // 3. Run each test case
-    const results = [];
-    let earlyExit = false;
-
-    try {
-        for (let i = 0; i < sampleTestCases.length; i++) {
-            const tc = sampleTestCases[i];
-            const start = Date.now();
-            const runResult = await runCode(spawnCmd, spawnArgs, lang, tc.input, timeLimit);
-            const elapsed = Date.now() - start;
-
-            const got      = runResult.output != null ? runResult.output.trim() : "";
-            const expected = tc.output.trim();
-            const passed   = isCustom ? runResult.success : (runResult.success && got === expected);
-
-            results.push({
-                index:    i + 1,
-                input:    tc.input,
-                expected: isCustom ? null : tc.output,
-                structuredInput: tc.structuredInput ?? null,
-                got:      runResult.success ? runResult.output : (runResult.output || ""),
-                passed,
-                verdict:  isCustom
-                    ? (runResult.success ? "Finished" : runResult.verdict)
-                    : (passed ? "Accepted" : (runResult.success ? "Wrong Answer" : runResult.verdict)),
-                time:     `${elapsed}ms`,
-                executionTime: elapsed,
-                isCustom
-            });
-
-            // On TLE / Runtime Error, skip remaining cases
-            if (!runResult.success) {
-                for (let j = i + 1; j < sampleTestCases.length; j++) {
-                    results.push({
-                        index:    j + 1,
-                        input:    sampleTestCases[j].input,
-                        expected: sampleTestCases[j].output,
-                        structuredInput: sampleTestCases[j].structuredInput ?? null,
-                        got:      "",
-                        passed:   false,
-                        verdict:  "Skipped",
-                        time:     "—",
-                    });
-                }
-                earlyExit = true;
-                break;
-            }
-        }
-    } finally {
-        if (compileResult && compileResult.submissionDir) {
-            cleanup(compileResult.submissionDir);
-        }
-    }
-
-    const allPassed   = results.every(r => r.passed);
-    const firstFailed = results.find(r => !r.passed);
-
-    return res.json({
-        success: allPassed,
-        verdict: isCustom
-            ? (allPassed ? "Finished" : (firstFailed?.verdict ?? "Runtime Error"))
-            : (allPassed ? "All Samples Passed" : (firstFailed?.verdict ?? "Wrong Answer")),
-        results,
-    });
-});
-
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => {
-    console.log(`🚀 Compiler server running on port ${PORT}`);
-});
-
-// ── BullMQ worker ─────────────────────────────────────────────────────────────
-// Starts alongside the HTTP server. All execution logic stays in services/.
-require('./src/worker');
+module.exports = { app, server };

@@ -1,305 +1,225 @@
-const { spawn, spawnSync } = require('child_process');
+const { spawn, execFile } = require('child_process');
+const { promisify } = require('util');
 const path = require('path');
 const fs = require('fs');
+
+const execFileAsync = promisify(execFile);
 
 /**
  * services/dockerManager.js
  *
- * Production-grade Docker container sandbox manager for CodeDuel.
+ * Production-grade per-submission Docker sandbox manager for CodeDuel.
  *
- * Architecture Principles:
- * 1. Persistent, Pre-Warmed Container Pool per Language:
- *    - Eliminates the 500ms-1500ms startup penalty of per-run `docker run --rm`.
- *    - Commands execute via low-latency (~20ms) `docker exec`.
- * 2. Strict Cgroup & Namespace Hardening:
- *    - --network none       : Total network air-gap. No internet, LAN, or host socket access.
- *    - --memory 512m        : Hard memory ceiling (host RAM protection).
- *    - --memory-swap 512m   : Swap disabled so OOM is triggered promptly instead of thrashing.
- *    - --cpus 1.5           : Throttles CPU pegging attacks.
- *    - --pids-limit 64      : Immunity against fork bombs.
- * 3. Mount Isolation & Submission Atomicity:
- *    - ONLY the host's scratch `temp/` folder is mounted into the container at `/temp`.
- *    - Server source code, `.env`, Firebase keys, and cloud credentials are NEVER mounted.
- *    - Each submission resides in an isolated UUID directory `/temp/<submissionId>`.
- * 4. Self-Healing Watchdog (Auto-Restart):
- *    - Probes `docker inspect` before execution.
- *    - Automatically restarts stopped containers or spins up new ones if terminated.
+ * Security & Architecture Principles:
+ * 1. One Ephemeral Container per Submission (`codeduel-sub-<uuid>`):
+ *    - Created once during compile, reused across all test cases of THAT submission,
+ *      then destroyed immediately in `finally`.
+ *    - Eliminates cross-submission file/process snooping and shared PID/RAM contention.
+ * 2. Strict Cgroup, Mount & Capability Hardening:
+ *    - --network none                     : Total network air-gap.
+ *    - --memory 256m --memory-swap 256m   : Hard RAM ceiling, swap disabled.
+ *    - --cpus 1.0                         : Throttles CPU pegging.
+ *    - --pids-limit 32                    : Fork-bomb protection per submission.
+ *    - --read-only                        : Immutable container root filesystem.
+ *    - --tmpfs /tmp:rw,noexec,nosuid,...  : RAM-only scratch /tmp that cannot execute binaries.
+ *    - --cap-drop=ALL + no-new-privileges : Zero Linux capabilities / privilege escalation.
+ *    - -v <submissionDir>:/work:rw        : Mounts ONLY that submission's UUID folder.
+ * 3. Direct argv execution (`docker exec` without `sh -c`) + async cleanup (no event-loop blocking).
  */
 
-const CONTAINER_CONFIGS = {
-  cpp: {
-    containerName: process.env.DOCKER_CPP_CONTAINER || 'codeduel-sandbox-cpp',
-    image: process.env.DOCKER_CPP_IMAGE || 'gcc:13',
-  },
-  c: {
-    containerName: process.env.DOCKER_C_CONTAINER || 'codeduel-sandbox-c',
-    image: process.env.DOCKER_C_IMAGE || 'gcc:13',
-  },
-  python: {
-    containerName: process.env.DOCKER_PYTHON_CONTAINER || 'codeduel-sandbox-python',
-    image: process.env.DOCKER_PYTHON_IMAGE || 'python:3.11-slim',
-  },
-  java: {
-    containerName: process.env.DOCKER_JAVA_CONTAINER || 'codeduel-sandbox-java',
-    image: process.env.DOCKER_JAVA_IMAGE || 'eclipse-temurin:21-jdk-jammy',
-  },
+const CONTAINER_IMAGES = {
+  cpp:    process.env.DOCKER_CPP_IMAGE    || 'gcc:13',
+  c:      process.env.DOCKER_C_IMAGE      || 'gcc:13',
+  python: process.env.DOCKER_PYTHON_IMAGE || 'python:3.11-slim',
+  java:   process.env.DOCKER_JAVA_IMAGE   || 'eclipse-temurin:21-jdk-jammy',
 };
 
 let cachedDockerAvailable = null;
 let lastDockerCheckTime = 0;
-const DOCKER_CHECK_TTL_MS = 60000; // Cache Docker availability for 60 seconds
+let pendingDockerCheck = null;
+const DOCKER_CHECK_TTL_MS = 60000;
 
 /**
- * Checks if the Docker CLI and daemon are operational.
- * @returns {boolean}
+ * Asynchronously checks if the Docker CLI and daemon are operational (cached for 60s,
+ * with single-flight deduplication so concurrent callers share one check without blocking Node).
+ * @returns {Promise<boolean>}
  */
-function isDockerAvailable() {
+async function isDockerAvailable() {
   const now = Date.now();
   if (cachedDockerAvailable !== null && (now - lastDockerCheckTime) < DOCKER_CHECK_TTL_MS) {
     return cachedDockerAvailable;
   }
 
-  try {
-    const res = spawnSync('docker', ['info', '--format', '{{.ServerVersion}}'], {
-      timeout: 3000,
-      encoding: 'utf8',
-    });
-    cachedDockerAvailable = res.status === 0;
-  } catch (_) {
-    cachedDockerAvailable = false;
+  if (pendingDockerCheck) {
+    return pendingDockerCheck;
   }
 
-  lastDockerCheckTime = now;
-  return cachedDockerAvailable;
+  pendingDockerCheck = (async () => {
+    try {
+      await execFileAsync('docker', ['info', '--format', '{{.ServerVersion}}'], {
+        timeout: 3000,
+      });
+      cachedDockerAvailable = true;
+    } catch (_) {
+      cachedDockerAvailable = false;
+    } finally {
+      lastDockerCheckTime = Date.now();
+      pendingDockerCheck = null;
+    }
+    return cachedDockerAvailable;
+  })();
+
+  return pendingDockerCheck;
 }
 
 /**
- * Determines whether Docker mode should be used.
- * @returns {'docker' | 'process'}
+ * Asynchronously determines whether Docker mode or host process fallback should be used.
+ * Set REQUIRE_DOCKER=true (or SANDBOX_MODE=docker + REQUIRE_DOCKER=true) in production
+ * so untrusted code never falls back to host execution.
+ *
+ * @returns {Promise<'docker' | 'process'>}
  */
-function getEffectiveSandboxMode() {
+async function getEffectiveSandboxMode() {
   const configuredMode = (process.env.SANDBOX_MODE || '').toLowerCase().trim();
+  const requireDocker = process.env.REQUIRE_DOCKER === 'true';
+
   if (configuredMode === 'process') {
+    if (requireDocker) {
+      throw new Error('[dockerManager] Conflict: REQUIRE_DOCKER=true cannot be combined with SANDBOX_MODE=process.');
+    }
     return 'process';
   }
 
-  if (configuredMode === 'docker') {
-    if (!isDockerAvailable()) {
-      if (process.env.REQUIRE_DOCKER === 'true') {
-        throw new Error('[dockerManager] REQUIRE_DOCKER=true but Docker daemon is not running or unreachable.');
-      }
-      console.warn('[dockerManager] ⚠️ SANDBOX_MODE=docker specified, but Docker daemon is unreachable. Falling back to host process sandbox.');
-      return 'process';
-    }
+  const dockerUp = await isDockerAvailable();
+  if (dockerUp) {
     return 'docker';
   }
 
-  // Auto mode: use Docker if available, otherwise host process sandbox
-  return isDockerAvailable() ? 'docker' : 'process';
+  if (requireDocker) {
+    throw new Error('[dockerManager] REQUIRE_DOCKER=true but Docker daemon is not running or unreachable.');
+  }
+
+  if (configuredMode === 'docker') {
+    console.warn('[dockerManager] ⚠️ SANDBOX_MODE=docker specified, but Docker daemon is unreachable. Falling back to host process sandbox.');
+  }
+  return 'process';
 }
 
 /**
- * Resolves the host temporary directory and formats it for Docker mounting.
- * @returns {{ hostDir: string, mountPath: string }}
+ * Resolves the host temporary directory.
+ * @returns {string}
  */
-function getHostTempMount() {
+function getHostTempRoot() {
   const hostDir = path.resolve(__dirname, '..', 'temp');
   if (!fs.existsSync(hostDir)) {
     fs.mkdirSync(hostDir, { recursive: true });
   }
-
-  // Normalize path for Docker CLI on Windows/Linux
-  let mountPath = hostDir.replace(/\\/g, '/');
-  return { hostDir, mountPath };
+  return hostDir;
 }
 
 /**
- * Converts a host path under Compiler_Server/temp to the container path (/temp/...).
+ * Converts a host path inside a submissionDir into `/work/<relativePath>` inside the container.
  * @param {string} hostPath
+ * @param {string} submissionDir
  * @returns {string}
  */
-function toContainerPath(hostPath) {
-  const { hostDir } = getHostTempMount();
-  const normalizedHostDir = hostDir.replace(/\\/g, '/');
-  const normalizedTarget = hostPath.replace(/\\/g, '/');
-
-  if (normalizedTarget.startsWith(normalizedHostDir)) {
-    return '/temp' + normalizedTarget.slice(normalizedHostDir.length);
+function toContainerWorkPath(hostPath, submissionDir) {
+  if (!submissionDir) return hostPath;
+  const rel = path.relative(submissionDir, hostPath);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+    return hostPath;
   }
-  return normalizedTarget;
+  return '/work/' + rel.replace(/\\/g, '/');
 }
 
 /**
- * Ensures the dedicated container for the given language is running.
- * Auto-heals: restarts stopped container or spawns a new one if missing.
+ * Spawns an isolated, hardened ephemeral container scoped to a single submission.
  *
- * @param {string} language
- * @returns {{ ok: boolean, containerName: string, error?: string }}
+ * @param {{ language: string, submissionId: string, submissionDir: string }} opts
+ * @returns {Promise<{ ok: boolean, containerName: string, error?: string }>}
  */
-function ensureContainerRunning(language) {
+async function createSubmissionContainer({ language, submissionId, submissionDir }) {
   const langKey = (language || '').toLowerCase().trim();
-  const config = CONTAINER_CONFIGS[langKey];
-  if (!config) {
-    throw new Error(`[dockerManager] Unsupported container language: "${language}"`);
+  const image = CONTAINER_IMAGES[langKey];
+  if (!image) {
+    return { ok: false, containerName: '', error: `Unsupported container language: "${language}"` };
   }
 
-  const { containerName, image } = config;
-  const memLimit = process.env.DOCKER_MEM_LIMIT || '512m';
-  const cpuLimit = process.env.DOCKER_CPU_LIMIT || '1.5';
-  const pidsLimit = process.env.DOCKER_PIDS_LIMIT || '64';
+  const containerName = `codeduel-sub-${submissionId}`;
+  const memLimit = process.env.DOCKER_MEM_LIMIT || (langKey === 'java' ? '512m' : '256m');
+  const cpuLimit = process.env.DOCKER_CPU_LIMIT || '1.0';
+  const pidsLimit = process.env.DOCKER_PIDS_LIMIT || '32';
+  const maxLifetimeSec = String(Number(process.env.DOCKER_SUBMISSION_TTL_SEC) || 60);
+  const mountSource = path.resolve(submissionDir).replace(/\\/g, '/');
+
+  const runArgs = [
+    'run', '-d', '--rm',
+    '--name', containerName,
+    '--network', 'none',
+    '--memory', memLimit,
+    '--memory-swap', memLimit,
+    '--cpus', cpuLimit,
+    '--pids-limit', pidsLimit,
+    '--read-only',
+    '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges',
+    '-v', `${mountSource}:/work:rw`,
+    '-w', '/work',
+  ];
+
+  // Match host UID/GID on Linux so files created inside /work are not owned by root
+  if (process.platform !== 'win32' && typeof process.getuid === 'function' && process.env.SANDBOX_USE_HOST_UID !== 'false') {
+    runArgs.push('--user', `${process.getuid()}:${process.getgid()}`);
+  }
+
+  // Failsafe sleep ensures container self-terminates even if Node crashes mid-judge
+  runArgs.push(image, 'sleep', maxLifetimeSec);
 
   try {
-    // 1. Inspect container status
-    const inspect = spawnSync('docker', ['inspect', '-f', '{{.State.Running}}', containerName], {
-      timeout: 3000,
-      encoding: 'utf8',
-    });
-
-    if (inspect.status === 0) {
-      const isRunning = inspect.stdout.trim() === 'true';
-      if (isRunning) {
-        return { ok: true, containerName };
-      }
-
-      // Container exists but is stopped -> auto-restart it
-      console.log(`[dockerManager] 🔄 Container "${containerName}" was stopped. Auto-restarting...`);
-      const startRes = spawnSync('docker', ['start', containerName], { timeout: 5000, encoding: 'utf8' });
-      if (startRes.status === 0) {
-        console.log(`[dockerManager] ✅ Container "${containerName}" restarted successfully.`);
-        return { ok: true, containerName };
-      }
-      console.warn(`[dockerManager] Failed to restart "${containerName}", removing and recreating:`, startRes.stderr);
-      spawnSync('docker', ['rm', '-f', containerName], { timeout: 3000 });
-    }
-
-    // 2. Container does not exist -> spawn new hardened container
-    const { mountPath } = getHostTempMount();
-    console.log(`[dockerManager] 🚀 Spawning hardened container "${containerName}" (${image}) with mount "${mountPath}:/temp"...`);
-
-    const runArgs = [
-      'run', '-d',
-      '--name', containerName,
-      '--network', 'none',
-      '--memory', memLimit,
-      '--memory-swap', memLimit,
-      '--cpus', cpuLimit,
-      '--pids-limit', pidsLimit,
-      '-v', `${mountPath}:/temp`,
-      image,
-      'tail', '-f', '/dev/null',
-    ];
-
-    const runRes = spawnSync('docker', runArgs, { timeout: 15000, encoding: 'utf8' });
-    if (runRes.status !== 0) {
-      const errMsg = runRes.stderr || runRes.stdout || 'Unknown docker run error';
-      console.error(`[dockerManager] ❌ Failed to create container "${containerName}":`, errMsg);
-      return { ok: false, containerName, error: errMsg };
-    }
-
-    console.log(`[dockerManager] ✅ Container "${containerName}" is ready.`);
+    await execFileAsync('docker', runArgs, { timeout: 15000 });
     return { ok: true, containerName };
-
   } catch (err) {
-    console.error(`[dockerManager] Error ensuring container for "${language}":`, err.message);
-    return { ok: false, containerName, error: err.message };
+    const errMsg = err.stderr || err.message || 'Unknown docker run error';
+    console.error(`[dockerManager] ❌ Failed to spawn container "${containerName}":`, errMsg);
+    return { ok: false, containerName, error: errMsg };
   }
 }
 
 /**
- * Compiles source code inside the isolated Docker container.
+ * Asynchronously force-removes a per-submission container (terminates all processes inside it).
+ * Safe and idempotent if the container already exited and auto-removed via `--rm`.
  *
- * @param {object} options
- * @param {string} options.language - 'cpp' | 'c' | 'java'
- * @param {string} options.compileCmd - Shell compilation command using container paths (e.g. "g++ -std=c++17 /temp/uuid/main.cpp -o /temp/uuid/main")
- * @returns {Promise<{ success: boolean, verdict?: string, output?: string }>}
+ * @param {string|null|undefined} containerName
  */
-async function compileInContainer({ language, compileCmd }) {
-  const containerStatus = ensureContainerRunning(language);
-  if (!containerStatus.ok) {
-    return {
-      success: false,
-      verdict: 'Compile Error',
-      output: `Failed to initialize sandbox container: ${containerStatus.error}`,
-    };
+async function destroySubmissionContainer(containerName) {
+  if (!containerName) return;
+  try {
+    await execFileAsync('docker', ['rm', '-f', containerName], { timeout: 5000 });
+  } catch (_) {
+    // Ignore "No such container" when --rm already cleaned it up
   }
-
-  const { containerName } = containerStatus;
-  console.log(`🔨 [dockerManager] Compiling inside container "${containerName}": \`${compileCmd}\``);
-
-  return new Promise((resolve) => {
-    const child = spawn('docker', ['exec', containerName, 'sh', '-c', compileCmd]);
-
-    let stdoutData = '';
-    let stderrData = '';
-
-    child.stdout.on('data', (d) => { stdoutData += d.toString(); });
-    child.stderr.on('data', (d) => { stderrData += d.toString(); });
-
-    child.on('close', (exitCode) => {
-      if (exitCode !== 0) {
-        console.warn(`🔨 [dockerManager] Compilation failed inside container (code ${exitCode})`);
-        return resolve({
-          success: false,
-          verdict: 'Compile Error',
-          output: stderrData || stdoutData || `Compiler exited with code ${exitCode}`,
-        });
-      }
-
-      console.log(`🔨 [dockerManager] Compilation succeeded inside container.`);
-      resolve({
-        success: true,
-        output: stdoutData,
-      });
-    });
-
-    child.on('error', (err) => {
-      resolve({
-        success: false,
-        verdict: 'Compile Error',
-        output: err.message,
-      });
-    });
-  });
 }
 
 /**
- * Executes a binary or script inside the isolated Docker container with stdin/stdout piping,
- * output capping, and wall-clock timeout.
- *
- * @param {object} options
- * @param {string} options.language
- * @param {string} options.command - Path to binary inside container (e.g. /temp/uuid/main)
- * @param {Array<string>} [options.args]
- * @param {string} [options.input]
- * @param {number} [options.timeLimitMs]
- * @param {number} [options.maxOutputBytes]
- * @returns {Promise<{ success: boolean, verdict?: string, output?: string }>}
+ * Low-level async runner inside a submission container using direct argv (no shell interpolation).
  */
-async function runInContainer({
-  language,
+function execInContainer({
+  containerName,
   command,
   args = [],
-  input = '',
-  timeLimitMs = 2000,
+  input = null,
+  timeoutMs = 2000,
   maxOutputBytes = 1024 * 1024,
 }) {
-  const containerStatus = ensureContainerRunning(language);
-  if (!containerStatus.ok) {
-    return {
-      success: false,
-      verdict: 'Runtime Error',
-      output: `Failed to initialize sandbox container: ${containerStatus.error}`,
-    };
-  }
-
-  const { containerName } = containerStatus;
-  const containerCmd = [command, ...args].join(' ');
-
-  console.log(`🏃 [dockerManager] Executing inside container "${containerName}": "${containerCmd}" (Timeout: ${timeLimitMs}ms)`);
-
   return new Promise((resolve) => {
-    // Execute interactively (-i) so stdin pipe is connected to the process
-    const child = spawn('docker', ['exec', '-i', containerName, 'sh', '-c', containerCmd]);
+    const execArgs = ['exec'];
+    if (input !== null) execArgs.push('-i');
+    execArgs.push(containerName, command, ...args);
+
+    const child = spawn('docker', execArgs, {
+      stdio: [input !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+    });
 
     let stdoutData = '';
     let stderrData = '';
@@ -309,23 +229,17 @@ async function runInContainer({
 
     const timer = setTimeout(() => {
       timedOut = true;
-      console.warn(`🏃 [dockerManager] Testcase exceeded ${timeLimitMs}ms limit. Terminating exec process...`);
       child.kill('SIGKILL');
-      // Clean up any lingering process inside the container
-      try {
-        spawnSync('docker', ['exec', containerName, 'pkill', '-f', command], { timeout: 1000 });
-      } catch (_) {}
-    }, timeLimitMs);
+      // Destroy container immediately so runaway processes/forks inside it cannot linger
+      destroySubmissionContainer(containerName);
+    }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
       totalBytes += chunk.length;
       if (totalBytes > maxOutputBytes) {
         outputCapExceeded = true;
-        console.warn(`🏃 [dockerManager] Output size exceeded ${maxOutputBytes} bytes!`);
         child.kill('SIGKILL');
-        try {
-          spawnSync('docker', ['exec', containerName, 'pkill', '-f', command], { timeout: 1000 });
-        } catch (_) {}
+        destroySubmissionContainer(containerName);
         return;
       }
       stdoutData += chunk.toString();
@@ -336,65 +250,150 @@ async function runInContainer({
       if (totalBytes > maxOutputBytes) {
         outputCapExceeded = true;
         child.kill('SIGKILL');
+        destroySubmissionContainer(containerName);
         return;
       }
       stderrData += chunk.toString();
     });
 
     child.on('error', (err) => {
-      console.error('[dockerManager] Exec spawn error:', err);
       stderrData += `\nProcess error: ${err.message}`;
     });
 
-    try {
-      if (input) {
-        child.stdin.write(input);
+    if (input !== null && child.stdin) {
+      try {
+        if (input) child.stdin.write(input);
+        child.stdin.end();
+      } catch (err) {
+        console.warn('[dockerManager] Stdin write error:', err.message);
       }
-      child.stdin.end();
-    } catch (err) {
-      console.warn('[dockerManager] Stdin write error:', err.message);
     }
 
     child.on('close', (exitCode) => {
       clearTimeout(timer);
-
-      if (outputCapExceeded) {
-        return resolve({
-          success: false,
-          verdict: 'Output Limit Exceeded',
-          output: 'Standard output exceeded 1MB limit',
-        });
-      }
-
-      if (timedOut) {
-        return resolve({
-          success: false,
-          verdict: 'Time Limit Exceeded',
-        });
-      }
-
-      if (exitCode !== 0) {
-        return resolve({
-          success: false,
-          verdict: 'Runtime Error',
-          output: stderrData || `Exited with code ${exitCode}`,
-        });
-      }
-
-      return resolve({
-        success: true,
-        output: stdoutData,
+      resolve({
+        exitCode,
+        stdoutData,
+        stderrData,
+        timedOut,
+        outputCapExceeded,
       });
     });
   });
 }
 
+/**
+ * Compiles source code inside the submission's isolated Docker container with a strict timeout.
+ *
+ * @param {{ containerName: string, command: string, args?: string[], timeoutMs?: number, maxOutputBytes?: number }} opts
+ * @returns {Promise<{ success: boolean, verdict?: string, output?: string }>}
+ */
+async function compileInContainer({
+  containerName,
+  command,
+  args = [],
+  timeoutMs = Number(process.env.COMPILE_TIMEOUT_MS) || 10000,
+  maxOutputBytes = 64 * 1024,
+}) {
+  const res = await execInContainer({
+    containerName,
+    command,
+    args,
+    input: null,
+    timeoutMs,
+    maxOutputBytes,
+  });
+
+  if (res.timedOut) {
+    return {
+      success: false,
+      verdict: 'Compile Error',
+      output: `Compilation timed out after ${timeoutMs}ms`,
+    };
+  }
+
+  if (res.outputCapExceeded) {
+    return {
+      success: false,
+      verdict: 'Compile Error',
+      output: (res.stderrData || res.stdoutData || 'Compiler output exceeded limit').slice(0, maxOutputBytes),
+    };
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      success: false,
+      verdict: 'Compile Error',
+      output: res.stderrData || res.stdoutData || `Compiler exited with code ${res.exitCode}`,
+    };
+  }
+
+  return {
+    success: true,
+    output: res.stdoutData,
+  };
+}
+
+/**
+ * Runs a compiled binary or script inside the submission's isolated Docker container.
+ *
+ * @param {{ containerName: string, command: string, args?: string[], input?: string, timeLimitMs?: number, maxOutputBytes?: number }} opts
+ * @returns {Promise<{ success: boolean, verdict?: string, output?: string }>}
+ */
+async function runInContainer({
+  containerName,
+  command,
+  args = [],
+  input = '',
+  timeLimitMs = 2000,
+  maxOutputBytes = 1024 * 1024,
+}) {
+  const res = await execInContainer({
+    containerName,
+    command,
+    args,
+    input,
+    timeoutMs: timeLimitMs,
+    maxOutputBytes,
+  });
+
+  if (res.outputCapExceeded) {
+    return {
+      success: false,
+      verdict: 'Output Limit Exceeded',
+      output: 'Standard output exceeded 1MB limit',
+    };
+  }
+
+  if (res.timedOut) {
+    return {
+      success: false,
+      verdict: 'Time Limit Exceeded',
+    };
+  }
+
+  if (res.exitCode !== 0) {
+    return {
+      success: false,
+      verdict: 'Runtime Error',
+      output: res.stderrData || `Exited with code ${res.exitCode}`,
+    };
+  }
+
+  return {
+    success: true,
+    output: res.stdoutData,
+  };
+}
+
 module.exports = {
   isDockerAvailable,
   getEffectiveSandboxMode,
-  ensureContainerRunning,
+  getHostTempRoot,
+  toContainerWorkPath,
+  createSubmissionContainer,
+  destroySubmissionContainer,
   compileInContainer,
   runInContainer,
-  toContainerPath,
-  CONTAINER_CONFIGS,
+  CONTAINER_IMAGES,
 };

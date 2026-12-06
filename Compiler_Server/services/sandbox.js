@@ -1,12 +1,12 @@
 const { spawn, spawnSync } = require('child_process');
-const path = require('path');
 const {
   isDockerAvailable,
   getEffectiveSandboxMode,
-  ensureContainerRunning,
+  createSubmissionContainer,
+  destroySubmissionContainer,
   compileInContainer,
   runInContainer,
-  toContainerPath,
+  toContainerWorkPath,
 } = require('./dockerManager');
 
 /**
@@ -111,15 +111,13 @@ async function executeSandboxed({
   maxProcs = 32,
   maxOutputBytes = 1024 * 1024, // 1MB cap
   language = 'cpp',
+  containerName = null,
 }) {
-  const mode = getEffectiveSandboxMode();
-
-  // ── 1. Docker Sandbox Backend ──────────────────────────────────────────────
-  if (mode === 'docker') {
-    const containerCmd = toContainerPath(command);
+  // ── 1. Per-Submission Docker Sandbox Backend ─────────────────────────────────
+  if (containerName) {
     return runInContainer({
-      language,
-      command: containerCmd,
+      containerName,
+      command,
       args,
       input,
       timeLimitMs,
@@ -127,16 +125,19 @@ async function executeSandboxed({
     });
   }
 
-  // ── 2. Host Process Sandbox Backend ─────────────────────────────────────────
+  // ── 2. Host Process Sandbox Backend (Fallback) ───────────────────────────────
   probeNetworkIsolation();
 
   let finalCmd = command;
   let finalArgs = [...args];
 
-  // On Linux/Unix, construct ulimit wrapper and optional unshare network isolation
+  // On Linux/Unix, construct ulimit wrapper (skip ulimit -v for JVM since -Xmx256m handles heap)
   if (process.platform !== 'win32') {
     const memKb = memLimitMb * 1024;
-    const ulimitWrapper = `ulimit -v ${memKb}; ulimit -u ${maxProcs}; exec "$@"`;
+    const ulimitParts = language === 'java'
+      ? [`ulimit -u ${maxProcs}`]
+      : [`ulimit -v ${memKb}`, `ulimit -u ${maxProcs}`];
+    const ulimitWrapper = `${ulimitParts.join('; ')}; exec "$@"`;
 
     if (networkIsolationSupported) {
       finalCmd = 'unshare';
@@ -252,8 +253,9 @@ module.exports = {
   probeNetworkIsolation,
   isDockerAvailable,
   getEffectiveSandboxMode,
-  ensureContainerRunning,
+  createSubmissionContainer,
+  destroySubmissionContainer,
   compileInContainer,
   runInContainer,
-  toContainerPath,
+  toContainerWorkPath,
 };

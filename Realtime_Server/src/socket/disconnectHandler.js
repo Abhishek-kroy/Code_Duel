@@ -21,6 +21,7 @@ async function handleSocketDisconnect(socket, io, userId) {
     const currentSocketId = await redisClient.hget(ONLINE_USERS_KEY, userId).catch(() => null);
     if (currentSocketId === socket.id) {
       await redisClient.hdel(ONLINE_USERS_KEY, userId).catch(() => {});
+      socket.broadcast.emit('user-presence-changed', { userId, online: false });
       console.log(`[disconnectHandler] Removed ${userId} from ${ONLINE_USERS_KEY}`);
     }
 

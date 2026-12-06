@@ -40,18 +40,22 @@ router.get("/", authenticateToken, async (req, res) => {
   function mapDoc(d, fallbackType) {
     const data = d.data();
     return {
-      id:          d.id,
-      userId:      data.userId,
-      problemId:   data.problemId,
-      matchId:     data.matchId   || null,
-      matchType:   data.matchType || fallbackType,
-      code:        data.code      || null,
-      language:    data.language  || null,
-      verdict:     data.verdict,
-      passed:      data.passed,
-      total:       data.total,
-      submitCount: data.submitCount || 1,
-      submittedAt: data.submittedAt?.toDate?.()?.toISOString() ?? null,
+      id:            d.id,
+      userId:        data.userId,
+      problemId:     data.problemId,
+      roomId:        data.roomId    || data.matchId || null,
+      matchId:       data.matchId   || data.roomId  || null,
+      matchType:     data.matchType || fallbackType,
+      code:          data.code      || null,
+      language:      data.language  || null,
+      verdict:       data.verdict,
+      status:        data.status    || data.verdict || null,
+      passed:        data.passed,
+      total:         data.total,
+      submitCount:   data.submitCount || 1,
+      executionTime: data.executionTime ?? null,
+      compileError:  data.compileError ?? null,
+      submittedAt:   data.submittedAt?.toDate?.()?.toISOString() ?? null,
     };
   }
 
@@ -105,14 +109,18 @@ router.post("/", authenticateToken, async (req, res) => {
   const uid = req.user.uid;
   const {
     problemId,
+    roomId    = null,
     matchId   = null,
     matchType = "public",
     code      = "",
     language  = "",
     verdict,
+    status    = null,
     passed,
     total,
     submitCount = 1,
+    executionTime = null,
+    compileError  = null,
   } = req.body;
 
   if (!problemId || verdict === undefined || passed === undefined || total === undefined) {
@@ -126,21 +134,35 @@ router.post("/", authenticateToken, async (req, res) => {
   }
 
   try {
-    const docRef = await submissionsColl(uid, matchType).add({
-      userId:      uid,
+    const submissionData = {
+      userId:        uid,
       problemId,
-      matchId,
+      roomId:        roomId || matchId || null,
+      matchId:       matchId || roomId || null,
       matchType,
-      code,
-      language,
+      code:          code || "",
+      language:      language || "cpp",
       verdict,
-      passed,
-      total,
-      submitCount,
-      submittedAt: FieldValue.serverTimestamp(),
-    });
+      status:        status || verdict,
+      passed:        Number(passed) || 0,
+      total:         Number(total) || 0,
+      submitCount:   Number(submitCount) || 1,
+      executionTime: executionTime != null ? Number(executionTime) : null,
+      compileError:  compileError || null,
+      submittedAt:   FieldValue.serverTimestamp(),
+    };
 
-    console.log(`[POST /api/submissions] Saved submission ${docRef.id} for user ${uid} (${matchType})`);
+    // 1. Write to user's matchType subcollection
+    const docRef = await submissionsColl(uid, matchType).add(submissionData);
+
+    // 2. Also write to global submissions collection for centralized lookup
+    try {
+      await db.collection("submissions").add(submissionData);
+    } catch (globalErr) {
+      console.warn(`[POST /api/submissions] Warning saving to global submissions: ${globalErr.message}`);
+    }
+
+    console.log(`[POST /api/submissions] Saved submission ${docRef.id} for user ${uid} (${matchType}) — verdict: ${verdict}`);
     return res.status(201).json({ id: docRef.id });
   } catch (err) {
     console.error("[POST /api/submissions] Error:", err.message);

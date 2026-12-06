@@ -57,31 +57,53 @@ function startResultWorker(io) {
         `userId=${userId} status=${status}`
       );
 
-      // Look up the player's current socket ID
-      const socketId = await redisClient.hget(ONLINE_KEY, userId);
+      // Assemble normalized result payload with detailed fields
+      const testsPassedCount = job.data.testsPassed ?? job.data.passed ?? 0;
+      const totalTestsCount  = job.data.totalTests ?? job.data.total ?? 0;
+      const verdict = job.data.verdict || (
+        status === 'accepted' ? 'Accepted' :
+        status === 'tle' ? 'Time Limit Exceeded' :
+        status === 'compile_error' ? 'Compile Error' :
+        status === 'runtime_error' ? 'Runtime Error' :
+        status === 'ole' ? 'Output Limit Exceeded' :
+        'Wrong Answer'
+      );
+      const isSuccess = job.data.success ?? (status === 'accepted' || (testsPassedCount === totalTestsCount && totalTestsCount > 0));
 
-      if (!socketId) {
-        // Player disconnected before result arrived — log and discard
-        console.warn(
-          `[resultWorker] ⚠️  userId=${userId} is offline, ` +
-          `dropping result for jobId=${jobId}`
-        );
-        return; // job completes cleanly (no retry needed — player is gone)
-      }
-
-      io.to(socketId).emit('submission-result', {
+      const resultPayload = {
         jobId,
         userId,
         roomId,
+        problemId:     job.data.problemId,
         status,
-        testsPassed,
-        totalTests,
-        executionTime,
-      });
+        verdict,
+        compileError:  job.data.compileError || null,
+        success:       Boolean(isSuccess),
+        testsPassed:   testsPassedCount,
+        totalTests:    totalTestsCount,
+        passed:        testsPassedCount,
+        total:         totalTestsCount,
+        executionTime: executionTime || 0,
+        code:          job.data.code,
+        language:      job.data.language,
+        matchType:     job.data.matchType || 'public',
+        submitCount:   job.data.submitCount || 1,
+      };
+
+      // Look up the player's current socket ID
+      const socketId = await redisClient.hget(ONLINE_KEY, userId);
+
+      // Emit to user room (guarantees delivery across reconnects) and specific socketId
+      if (socketId) {
+        io.to(socketId).emit('submission-result', resultPayload);
+      }
+      if (userId) {
+        io.to(userId).emit('submission-result', resultPayload);
+      }
 
       console.log(
         `[resultWorker] ✅ Emitted submission-result to ` +
-        `userId=${userId} (${socketId}) — jobId=${jobId}`
+        `userId=${userId} (socketId=${socketId || 'offline'}) — jobId=${jobId} verdict=${verdict}`
       );
     },
     {

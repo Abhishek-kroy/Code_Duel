@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
-import { doc, onSnapshot, updateDoc, deleteDoc, serverTimestamp, deleteField } from 'firebase/firestore';
+import { doc, onSnapshot, updateDoc, deleteDoc, deleteField } from 'firebase/firestore';
 import { db } from '../config/firebase';
 import { useAuth } from '../context/AuthContext';
 import codeDuelLogo from '../assets/code_duel_logo.png';
@@ -18,6 +18,7 @@ export default function RoomPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [copied, setCopied] = useState(false);
+  const [starting, setStarting] = useState(false);
 
   // User profile states keyed by userId
   const [profiles, setProfiles] = useState({});
@@ -191,23 +192,33 @@ export default function RoomPage() {
     }
   };
 
-  // Creator starts the match
+  // Creator starts the match via backend (lazily assigns problemId + transitions to active)
   const handleStartMatch = async () => {
-    if (!room || !user || user.uid !== room.creatorId) return;
+    if (!room || !user || user.uid !== room.creatorId || starting) return;
     const participantsList = Object.values(room.participants || {});
     const allReady = participantsList.length > 1 && participantsList.every(p => p.ready);
     if (!allReady) return;
 
-    const roomRef = doc(db, 'rooms', roomId);
+    setStarting(true);
     try {
-      await updateDoc(roomRef, {
-        status: 'active',
-        startedAt: serverTimestamp()
+      const tok = await user.getIdToken();
+      const res = await fetch(`${API_BASE}/api/rooms/${roomId}/start`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tok}`,
+        },
       });
-      console.log(`[RoomPage] Creator started duel.`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      console.log(`[RoomPage] Creator started duel (lazy problemId=${data.problemId}).`);
     } catch (err) {
       console.error('Failed to start duel:', err);
       alert('Error starting duel: ' + err.message);
+    } finally {
+      setStarting(false);
     }
   };
 
@@ -454,15 +465,15 @@ export default function RoomPage() {
             {isCreator && (
               <button
                 onClick={handleStartMatch}
-                disabled={!allReady}
+                disabled={!allReady || starting}
                 className={`w-full py-3.5 text-sm font-bold uppercase tracking-widest rounded-xl transition-all flex items-center justify-center gap-2 ${
-                  allReady
+                  allReady && !starting
                     ? 'btn-primary shadow-lg shadow-[#9d1f15]/30 cursor-pointer border border-[#bd2e24]'
                     : 'bg-[#1e1e20] text-[#c9c7ba]/25 border border-white/[0.03] cursor-not-allowed'
                 }`}
               >
-                <Play size={14} className={allReady ? 'animate-pulse' : ''} />
-                Start Match ⚡
+                {starting ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} className={allReady ? 'animate-pulse' : ''} />}
+                {starting ? 'Starting Match…' : 'Start Match ⚡'}
               </button>
             )}
 

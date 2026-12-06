@@ -33,7 +33,7 @@ const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
  *
  * @returns {{ problem: object|null, loading: boolean, error: string|null }}
  */
-export function useProblem(problemId, skip = false, refetchKey = 0) {
+export function useProblem(problemId, skip = false, refetchKey = 0, excludeProblemId = null) {
   const [problem, setProblem] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError]     = useState(null);
@@ -50,10 +50,13 @@ export function useProblem(problemId, skip = false, refetchKey = 0) {
       setError(null);
       setProblem(null);
 
-      // Use /random when no specific ID is provided
+      // Use /random when no specific ID is provided (excluding current problem on shuffle)
+      const randomQuery = excludeProblemId
+        ? `?exclude=${encodeURIComponent(excludeProblemId)}`
+        : '';
       const url = problemId
         ? `${API_BASE}/api/problems/${problemId}`
-        : `${API_BASE}/api/problems/random`;
+        : `${API_BASE}/api/problems/random${randomQuery}`;
 
       console.log('[useProblem] problemId received:', problemId);
       console.log('[useProblem] fetching URL:', url);

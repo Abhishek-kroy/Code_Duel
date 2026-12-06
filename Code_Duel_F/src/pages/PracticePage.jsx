@@ -14,7 +14,93 @@ import { getStarterCode } from '../constants/starterTemplates';
 import { useAuth } from '../context/AuthContext';
 import IOBlock from '../components/IOBlock';
 import { parseProblemDescription } from '../utils/parseDescription';
+import {
+  defineCodeDuelTheme,
+  bindEditorShortcuts,
+  applyCompileMarkers,
+  getPreferredLanguage,
+  setPreferredLanguage,
+  loadCodeDraft,
+  saveCodeDraft,
+  clearCodeDraft,
+} from '../utils/monacoSetup';
 
+
+async function waitForSubmitResult(compilerUrl, jobData, idToken, signal) {
+  const eventsPath = jobData.eventsUrl || `/submit/${jobData.jobId}/events`;
+  const statusPath = jobData.statusUrl || `/submit/${jobData.jobId}`;
+
+  // 1. Try SSE stream first for instant verdict delivery without polling
+  try {
+    const sseRes = await fetch(`${compilerUrl}${eventsPath}`, {
+      headers: { Authorization: `Bearer ${idToken}`, Accept: 'text/event-stream' },
+      signal,
+    });
+
+    if (sseRes.ok && sseRes.body) {
+      const reader = sseRes.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+
+        const frames = buffer.split('\n\n');
+        buffer = frames.pop() ?? '';
+
+        for (const frame of frames) {
+          const lines = frame.split('\n');
+          let eventName = 'message';
+          const dataLines = [];
+          for (const line of lines) {
+            if (line.startsWith('event:')) eventName = line.slice(6).trim();
+            else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+          }
+          if (dataLines.length === 0) continue;
+
+          const payload = JSON.parse(dataLines.join('\n'));
+          if (eventName === 'result') {
+            await reader.cancel().catch(() => {});
+            if (payload.status === 'failed' && !payload.verdict) {
+              throw new Error(payload.message || 'Submission execution failed.');
+            }
+            return payload;
+          }
+          if (eventName === 'error') {
+            await reader.cancel().catch(() => {});
+            throw new Error(payload.message || 'Timed out waiting for submission result.');
+          }
+        }
+      }
+    }
+  } catch (err) {
+    if (err.name === 'AbortError') throw err;
+    // Fall through to status polling on SSE transport failure
+  }
+
+  // 2. Polling fallback against GET /submit/:jobId
+  const deadline = Date.now() + 65_000;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    await new Promise((r) => setTimeout(r, 1000));
+
+    const pollRes = await fetch(`${compilerUrl}${statusPath}`, {
+      headers: { Authorization: `Bearer ${idToken}` },
+      signal,
+    });
+    const pollData = await pollRes.json();
+    if (!pollRes.ok) {
+      throw new Error(pollData.message || `Server error ${pollRes.status}`);
+    }
+    if (pollData.status === 'completed' || pollData.status === 'failed') {
+      return pollData;
+    }
+  }
+
+  throw new Error('Timed out waiting for submission result.');
+}
 
 /* ─── helpers ──────────────────────────────────────────────────── */
 
@@ -62,14 +148,22 @@ export default function PracticePage() {
   const { user }  = useAuth();
 
   const [shuffleCount, setShuffleCount] = useState(0);
-  // Pass undefined → useProblem calls /api/problems/random (same as DuelPage logic).
-  // refetchKey=shuffleCount forces a fresh random fetch each time Shuffle is pressed.
-  const { problem, loading: problemLoading, error: problemError } = useProblem(undefined, false, shuffleCount);
+  const [excludeProblemId, setExcludeProblemId] = useState(null);
+  // Pass undefined → useProblem calls /api/problems/random (excluding previous ID on shuffle).
+  const { problem, loading: problemLoading, error: problemError } = useProblem(
+    undefined,
+    false,
+    shuffleCount,
+    excludeProblemId
+  );
 
   // Editor
-  const [lang, setLang]     = useState(DEFAULT_LANGUAGE);
-  const [code, setCode]     = useState(getStarterCode(DEFAULT_LANGUAGE, null));
+  const [lang, setLang]     = useState(() => getPreferredLanguage(DEFAULT_LANGUAGE));
+  const [code, setCode]     = useState(() => getStarterCode(getPreferredLanguage(DEFAULT_LANGUAGE), null));
   const editorRef           = useRef(null);
+  const monacoRef           = useRef(null);
+  const runHandlerRef       = useRef(null);
+  const submitHandlerRef    = useRef(null);
   const [editorFull, setEditorFull] = useState(false);
 
   // Console panel
@@ -90,9 +184,10 @@ export default function PracticePage() {
 
   const COMPILER_URL = import.meta.env.VITE_COMPILER_URL || 'http://localhost:3005';
 
-  // When problem or language changes, reset editor to starter code
+  // When problem or language changes, restore draft (if saved) or starter code
   useEffect(() => {
-    setCode(getStarterCode(lang, problem));
+    const saved = problem?.id ? loadCodeDraft(`practice:${problem.id}`, lang) : null;
+    setCode(saved !== null ? saved : getStarterCode(lang, problem));
     setRunResults(null);
     setRunVerdict(null);
     setRunError(null);
@@ -102,9 +197,31 @@ export default function PracticePage() {
     setConsoleOpen(false);
   }, [problem, lang]);
 
+  // Auto-save draft per (problemId, lang) debounced 450ms
+  useEffect(() => {
+    if (!problem?.id) return;
+    const t = setTimeout(() => {
+      saveCodeDraft(`practice:${problem.id}`, lang, code);
+    }, 450);
+    return () => clearTimeout(t);
+  }, [problem?.id, lang, code]);
+
+  // Sync inline compiler error squiggles inside Monaco
+  useEffect(() => {
+    applyCompileMarkers(
+      editorRef.current,
+      monacoRef.current,
+      compileError || submitResult?.compileError || '',
+      lang
+    );
+  }, [compileError, submitResult?.compileError, lang]);
+
   const handleLangChange = (newLang) => {
+    if (problem?.id) {
+      saveCodeDraft(`practice:${problem.id}`, lang, code);
+    }
+    setPreferredLanguage(newLang);
     setLang(newLang);
-    setCode(getStarterCode(newLang, problem));
     setRunResults(null);
     setRunVerdict(null);
     setRunError(null);
@@ -112,6 +229,9 @@ export default function PracticePage() {
   };
 
   const handleReset = () => {
+    if (problem?.id) {
+      clearCodeDraft(`practice:${problem.id}`, lang);
+    }
     setCode(getStarterCode(lang, problem));
     setRunResults(null);
     setRunVerdict(null);
@@ -122,6 +242,7 @@ export default function PracticePage() {
   };
 
   const handleShuffle = () => {
+    setExcludeProblemId(problem?.id || null);
     setShuffleCount(c => c + 1);
   };
 
@@ -170,9 +291,21 @@ export default function PracticePage() {
     }
   }, [problem, code, user, COMPILER_URL, isRunning, lang]);
 
-  // ── Submit: calls /submit on Compiler Server ──────────────────────
+  // ── Submit: calls BullMQ-backed /submit on Compiler Server ────────────────
+  const submitAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      submitAbortRef.current?.abort();
+    };
+  }, []);
+
   const handleSubmit = useCallback(async () => {
     if (!problem || isSubmitting || isRunning) return;
+
+    submitAbortRef.current?.abort();
+    const controller = new AbortController();
+    submitAbortRef.current = controller;
 
     setIsSubmitting(true);
     setConsoleOpen(true);
@@ -189,6 +322,7 @@ export default function PracticePage() {
           'Authorization': `Bearer ${idToken}`,
         },
         body: JSON.stringify({ problemId: problem.id, code, language: lang }),
+        signal: controller.signal,
       });
 
       const data = await res.json();
@@ -197,13 +331,22 @@ export default function PracticePage() {
         throw new Error(data.message || `Server error ${res.status}`);
       }
 
-      setSubmitResult(data);
+      const finalResult =
+        (res.status === 202 || data.queued) && data.jobId
+          ? await waitForSubmitResult(COMPILER_URL, data, idToken, controller.signal)
+          : data;
+
+      setSubmitResult(finalResult);
     } catch (err) {
+      if (err.name === 'AbortError') return;
       setSubmitError(err.message || 'Could not reach the compiler server.');
     } finally {
       setIsSubmitting(false);
     }
   }, [problem, code, user, COMPILER_URL, isSubmitting, isRunning, lang]);
+
+  runHandlerRef.current = handleRun;
+  submitHandlerRef.current = handleSubmit;
 
   const busy = isRunning || isSubmitting;
 
@@ -530,8 +673,16 @@ export default function PracticePage() {
               language={LANGUAGES.find(l => l.id === lang)?.monacoLang ?? 'javascript'}
               value={code}
               onChange={v => setCode(v ?? '')}
-              onMount={editor => { editorRef.current = editor; }}
-              theme="vs-dark"
+              beforeMount={defineCodeDuelTheme}
+              onMount={(editor, monacoInstance) => {
+                editorRef.current = editor;
+                monacoRef.current = monacoInstance;
+                bindEditorShortcuts(editor, monacoInstance, {
+                  onRunRef: runHandlerRef,
+                  onSubmitRef: submitHandlerRef,
+                });
+              }}
+              theme="codeduel-dark"
               options={{
                 fontSize: 13,
                 fontFamily: "'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace",
@@ -542,6 +693,8 @@ export default function PracticePage() {
                 lineNumbers: 'on',
                 glyphMargin: false,
                 folding: true,
+                tabSize: 4,
+                detectIndentation: false,
                 wordWrap: 'off',
                 automaticLayout: true,
                 smoothScrolling: true,
@@ -861,6 +1014,14 @@ function SubmitResultPanel({ result }) {
       {isAC && (
         <div className="flex items-center gap-2 text-brand-green text-xs font-bold px-3 py-2 bg-brand-green/5 border border-brand-green/20 rounded-xl">
           <Zap size={13} className="flex-shrink-0" /> All hidden test cases passed! Great work.
+        </div>
+      )}
+
+      {/* Persistence warning if history queuing failed */}
+      {result.persisted === false && (
+        <div className="flex items-center gap-2 text-brand-amber text-xs px-3 py-2 bg-brand-amber/10 border border-brand-amber/25 rounded-xl">
+          <AlertTriangle size={13} className="flex-shrink-0" />
+          {result.warning || 'Submission judged, but saving submission history failed.'}
         </div>
       )}
     </div>

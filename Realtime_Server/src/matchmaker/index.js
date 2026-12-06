@@ -112,6 +112,9 @@ async function onMatchFound(io, player1, player2, matchAttemptId) {
     player2.userId
   );
 
+  // Clean up queue join timestamps to prevent Redis memory leak
+  await redisClient.hdel('queue_joined_at', player1.userId, player2.userId).catch(() => {});
+
   const p1Online = Boolean(socketId1);
   const p2Online = Boolean(socketId2);
 

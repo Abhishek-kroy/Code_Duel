@@ -15,6 +15,17 @@ import { doc, onSnapshot, updateDoc, serverTimestamp, addDoc, collection } from 
 import { db } from '../config/firebase';
 import IOBlock from '../components/IOBlock';
 import { parseProblemDescription } from '../utils/parseDescription';
+import { useSocket } from '../hooks/useSocket';
+import {
+  defineCodeDuelTheme,
+  bindEditorShortcuts,
+  applyCompileMarkers,
+  getPreferredLanguage,
+  setPreferredLanguage,
+  loadCodeDraft,
+  saveCodeDraft,
+  clearCodeDraft,
+} from '../utils/monacoSetup';
 
 // eslint-disable-next-line no-unused-vars
 const JUDGE0_BASE_URL = import.meta.env.VITE_JUDGE0_URL || '';
@@ -201,6 +212,21 @@ export default function DuelPage() {
   const { problem, loading: problemLoading, error: problemError } = useProblem(problemId, shouldSkipProblemFetch);
 
   const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:4000';
+  const REALTIME_URL = import.meta.env.VITE_REALTIME_URL || 'http://localhost:3001';
+
+  // Real-time socket connection to Realtime_Server for BullMQ submission judging
+  const { socketRef, connected: socketConnected } = useSocket(user?.uid);
+  const activeSubmissionRef = useRef(null);
+  const submissionTimeoutRef = useRef(null);
+
+  // Safety cleanup for timeout on unmount
+  useEffect(() => {
+    return () => {
+      if (submissionTimeoutRef.current) {
+        clearTimeout(submissionTimeoutRef.current);
+      }
+    };
+  }, []);
 
   // Subscribe to room updates in Firestore
   useEffect(() => {
@@ -265,13 +291,33 @@ export default function DuelPage() {
   }, [room?.participants, API_BASE]);
 
   // Editor states
-  const [lang, setLang] = useState(DEFAULT_LANGUAGE);
-  const [code, setCode] = useState(getStarterCode(DEFAULT_LANGUAGE, null));
+  const [lang, setLang] = useState(() => getPreferredLanguage(DEFAULT_LANGUAGE));
+  const [code, setCode] = useState(() => getStarterCode(getPreferredLanguage(DEFAULT_LANGUAGE), null));
   const editorRef = useRef(null);
+  const monacoRef = useRef(null);
+  const runHandlerRef = useRef(null);
+  const submitHandlerRef = useRef(null);
+
+  const draftScope = roomId ? `duel:${roomId}` : (problem?.id ? `duel:${problem.id}` : null);
 
   useEffect(() => {
-    setCode(getStarterCode(lang, problem));
-  }, [problem, lang]);
+    const saved = draftScope ? loadCodeDraft(draftScope, lang) : null;
+    setCode(saved !== null ? saved : getStarterCode(lang, problem));
+  }, [problem, lang, draftScope]);
+
+  // Debounced draft auto-save so refreshing during a live duel restores code
+  useEffect(() => {
+    if (!draftScope) return;
+    const t = setTimeout(() => {
+      saveCodeDraft(draftScope, lang, code);
+    }, 450);
+    return () => clearTimeout(t);
+  }, [draftScope, lang, code]);
+
+  // Inline compile error squiggles in Monaco
+  useEffect(() => {
+    applyCompileMarkers(editorRef.current, monacoRef.current, compileError || '', lang);
+  }, [compileError, lang]);
 
   // 10 minutes (600 seconds) match duration based on Firestore startedAt
   const [timeLeft, setTimeLeft] = useState(600);
@@ -445,14 +491,20 @@ export default function DuelPage() {
   const urgency = timeLeft < 300 ? 'urgent' : timeLeft < 600 ? 'warning' : 'normal';
 
   const handleLangChange = (newLang) => {
+    if (draftScope) {
+      saveCodeDraft(draftScope, lang, code);
+    }
+    setPreferredLanguage(newLang);
     setLang(newLang);
-    setCode(getStarterCode(newLang, problem));
     setTestResults(null);
     setCompileError(null);
     setRunVerdict(null);
   };
 
   const handleReset = () => {
+    if (draftScope) {
+      clearCodeDraft(draftScope, lang);
+    }
     setCode(getStarterCode(lang, problem));
     setTestResults(null);
     setSubmitError(null);
@@ -659,83 +711,81 @@ export default function DuelPage() {
     }
   };
 
-  const handleSubmit = useCallback(async () => {
-    if (!problem) return;
-    setIsRunning(true);
-    setConsoleOpen(true);
-    setConsoleTab('tests');
-    setSubmitError(null);
-    setCompileError(null);
-    setRunVerdict(null);
-    setIsCustomRun(false);
+  // ── BullMQ Real-time Submission Pipeline ──────────────────────────────────
+  // 1. Frontend emits 'submit-code' to Realtime_Server via WebSocket.
+  // 2. Realtime_Server pushes job to BullMQ "submissions" queue.
+  // 3. Compiler_Server worker consumes job, executes judgeCode, saves to DB,
+  //    and pushes result to BullMQ "results" queue.
+  // 4. Realtime_Server resultWorker consumes "results" queue and emits 'submission-result'
+  //    to the client's socket.
+  // ──────────────────────────────────────────────────────────────────────────
 
-    // Increment submit count for this player
-    submitCountRef.current += 1;
-    const currentSubmitCount = submitCountRef.current;
+  // Listen for BullMQ submission results routed through Realtime_Server
+  useEffect(() => {
+    const socket = socketRef.current;
+    if (!socket) return;
 
-    try {
-      const compilerUrl = import.meta.env.VITE_COMPILER_URL || 'http://localhost:3005';
-      const idToken = user ? await user.getIdToken() : '';
-      const res = await fetch(`${compilerUrl}/submit`, {
-        method: 'POST',
-        headers: { 
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${idToken}`
-        },
-        body: JSON.stringify({ problemId: problem.id, code, language: lang }),
-      });
+    const handleSubmissionResult = async (data) => {
+      // Guard: only process results intended for the current user and room
+      if (data.userId && user?.uid && data.userId !== user.uid) return;
+      if (data.roomId && roomId && data.roomId !== roomId) return;
 
-      const data = await res.json();
+      console.log('[DuelPage] 📥 Received submission-result from BullMQ pipeline:', data);
 
-      if (!res.ok) {
-        throw new Error(data.message || `Server error ${res.status}`);
+      if (submissionTimeoutRef.current) {
+        clearTimeout(submissionTimeoutRef.current);
+        submissionTimeoutRef.current = null;
       }
 
-      if (data.verdict === 'Compile Error' || data.compileError) {
+      setIsRunning(false);
+
+      if (data.verdict === 'Compile Error' || data.compileError || data.status === 'compile_error') {
         setCompileError(data.compileError || 'Compilation failed.');
         setRunVerdict('Compile Error');
         setTestResults([]);
-        setIsRunning(false);
         return;
       }
 
-      // Map compiler verdict to UI results
-      const total = data.total ?? 0;
-      const passed = data.passed ?? 0;
+      const total = data.total ?? data.totalTests ?? 0;
+      const passed = data.passed ?? data.testsPassed ?? 0;
+      const verdict = data.verdict || (passed === total && total > 0 ? 'Accepted' : 'Wrong Answer');
 
-      // Build a summary result card per test case
+      // Build summary result card per test case
       const results = Array.from({ length: total }, (_, i) => ({
         label: `Hidden Test ${i + 1}`,
         input: '(hidden)',
         expected: '(hidden)',
         got: i < passed ? '✓ Passed' : '✗ Failed',
         passed: i < passed,
-        time: '—',
-        verdict: i < passed ? 'Accepted' : (data.verdict || 'Wrong Answer'),
+        time: data.executionTime ? `${data.executionTime}ms` : '—',
+        verdict: i < passed ? 'Accepted' : (verdict || 'Wrong Answer'),
       }));
 
       setTestResults(results.length ? results : null);
-      setRunVerdict(data.verdict);
+      setRunVerdict(verdict);
 
       const solved = (passed === total && total > 0);
+      const subCount = data.submitCount ?? activeSubmissionRef.current?.currentSubmitCount ?? submitCountRef.current;
+      const submittedCode = data.code || activeSubmissionRef.current?.code || code;
+      const submittedLang = data.language || activeSubmissionRef.current?.lang || lang;
 
       // Update room document in Firestore
       if (room && roomId) {
         const roomRef = doc(db, 'rooms', roomId);
         const userRef = `participants.${user.uid}`;
-        const progressVal = Math.round((passed / total) * 100);
+        const progressVal = total > 0 ? Math.round((passed / total) * 100) : 0;
         const updateData = {
           [`${userRef}.score`]: passed,
           [`${userRef}.testCasesPassed`]: passed,
           [`${userRef}.progress`]: progressVal,
-          [`${userRef}.submitCount`]: currentSubmitCount,
-          [`${userRef}.lastCode`]: code,
-          [`${userRef}.language`]: lang,
+          [`${userRef}.submitCount`]: subCount,
+          [`${userRef}.lastCode`]: submittedCode,
+          [`${userRef}.language`]: submittedLang,
         };
-        
+
         if (solved) {
           updateData[`${userRef}.solved`] = true;
-          updateData[`${userRef}.bestCode`] = code;
+          updateData[`${userRef}.bestCode`] = submittedCode;
         }
 
         // If this player solved it, create match doc and mark room completed
@@ -752,12 +802,12 @@ export default function DuelPage() {
               score: isCurrent ? passed : (p.score ?? 0),
               testCasesPassed: isCurrent ? passed : (p.testCasesPassed ?? p.score ?? 0),
               progress: isCurrent ? progressVal : (p.progress ?? 0),
-              bestCode: isCurrent ? code : (p.bestCode ?? p.lastCode ?? ''),
-              code: isCurrent ? code : (p.lastCode ?? p.bestCode ?? ''),
-              language: isCurrent ? lang : (p.language ?? ''),
+              bestCode: isCurrent ? submittedCode : (p.bestCode ?? p.lastCode ?? ''),
+              code: isCurrent ? submittedCode : (p.lastCode ?? p.bestCode ?? ''),
+              language: isCurrent ? submittedLang : (p.language ?? ''),
               solved: isCurrent ? true : (p.solved ?? false),
               surrendered: p.surrendered ?? false,
-              submitCount: isCurrent ? currentSubmitCount : (p.submitCount ?? 0),
+              submitCount: isCurrent ? subCount : (p.submitCount ?? 0),
             };
           });
 
@@ -808,39 +858,102 @@ export default function DuelPage() {
         // Navigation on solve is handled by onSnapshot listener detecting status=completed + matchId
       }
 
-      if (data.success) {
+      if (data.success || solved) {
         setSubmitted(true);
       } else {
-        setSubmitError(`Verdict: ${data.verdict} (${passed}/${total} passed)`);
+        setSubmitError(`Verdict: ${verdict} (${passed}/${total} passed)`);
       }
+      // Note: Submission persistence is fully server-authoritative and handled
+      // asynchronously by Backend API via the 'submissions-persist' BullMQ queue.
+    };
 
-      // Save submission record (fire-and-forget — never blocks match flow)
-      if (user) {
-        user.getIdToken().then((tok) => {
-          fetch(`${API_BASE}/api/submissions`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${tok}` },
-            body: JSON.stringify({
-              problemId: problem.id,
-              matchId:   room?.matchId || null,
-              matchType,
-              code,
-              language:    lang,
-              verdict:     data.verdict || 'Wrong Answer',
-              passed,
-              total,
-              submitCount: currentSubmitCount,
-            }),
-          }).catch((e) => console.warn('[DuelPage] submission save failed (non-fatal):', e.message));
+    const handleSubmissionError = (err) => {
+      console.error('[DuelPage] ❌ Submission error from realtime server:', err);
+      if (submissionTimeoutRef.current) {
+        clearTimeout(submissionTimeoutRef.current);
+        submissionTimeoutRef.current = null;
+      }
+      setIsRunning(false);
+      setSubmitError(err.message || 'Submission error occurred on Realtime Server');
+    };
+
+    socket.on('submission-result', handleSubmissionResult);
+    socket.on('submission-error', handleSubmissionError);
+
+    return () => {
+      socket.off('submission-result', handleSubmissionResult);
+      socket.off('submission-error', handleSubmissionError);
+    };
+  }, [user, roomId, problem, code, lang, room, matchType, API_BASE, socketRef, socketConnected]);
+
+  // Submit handler: queues code to BullMQ via Realtime Server
+  const handleSubmit = useCallback(async () => {
+    if (!problem || !user) return;
+    setIsRunning(true);
+    setConsoleOpen(true);
+    setConsoleTab('tests');
+    setSubmitError(null);
+    setCompileError(null);
+    setRunVerdict(null);
+    setIsCustomRun(false);
+
+    // Increment submit count for this player
+    submitCountRef.current += 1;
+    const currentSubmitCount = submitCountRef.current;
+    const jobId = `sub_${roomId || 'duel'}_${user.uid}_${Date.now()}`;
+
+    activeSubmissionRef.current = {
+      jobId,
+      code,
+      lang,
+      currentSubmitCount,
+    };
+
+    // Safety timeout: 30s cap if BullMQ worker is delayed or disconnected
+    if (submissionTimeoutRef.current) clearTimeout(submissionTimeoutRef.current);
+    submissionTimeoutRef.current = setTimeout(() => {
+      setIsRunning(false);
+      setSubmitError('Submission timed out waiting for BullMQ compiler worker. Please try again.');
+    }, 30000);
+
+    const payload = {
+      jobId,
+      userId: user.uid,
+      roomId,
+      problemId: problem.id,
+      code,
+      language: lang,
+      matchType,
+      submitCount: currentSubmitCount,
+    };
+
+    try {
+      if (socketRef.current && socketRef.current.connected) {
+        console.log('[DuelPage] 📤 Emitting submit-code to BullMQ via Realtime Server:', payload);
+        socketRef.current.emit('submit-code', payload);
+      } else {
+        // Fallback: enqueue via Realtime Server HTTP endpoint
+        console.log('[DuelPage] 📤 Enqueueing submission to BullMQ via Realtime HTTP:', payload);
+        const res = await fetch(`${REALTIME_URL}/api/submissions/queue`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
         });
+
+        if (!res.ok) {
+          const errData = await res.json().catch(() => ({}));
+          throw new Error(errData.error || `Realtime server error ${res.status}`);
+        }
       }
     } catch (err) {
-      const targetPort = ' on port 3005';
-      setSubmitError(err.message || `Compiler server unreachable. Is it running${targetPort}?`);
-    } finally {
+      if (submissionTimeoutRef.current) clearTimeout(submissionTimeoutRef.current);
       setIsRunning(false);
+      setSubmitError(err.message || 'Failed to submit code to BullMQ queue.');
     }
-  }, [problem, code, room, roomId, user, lang, matchType, submitCountRef, API_BASE]);
+  }, [problem, code, lang, roomId, user, matchType, socketRef, REALTIME_URL]);
+
+  runHandlerRef.current = handleRun;
+  submitHandlerRef.current = handleSubmit;
 
   const DIFF_COLOR = { 
     Easy: 'text-brand-green bg-brand-green/10 border-brand-green/20', 
@@ -1209,8 +1322,16 @@ export default function DuelPage() {
               language={LANGUAGES.find(l => l.id === lang)?.monacoLang ?? 'javascript'}
               value={code}
               onChange={(val) => setCode(val ?? '')}
-              onMount={(editor) => { editorRef.current = editor; }}
-              theme="vs-dark"
+              beforeMount={defineCodeDuelTheme}
+              onMount={(editor, monacoInstance) => {
+                editorRef.current = editor;
+                monacoRef.current = monacoInstance;
+                bindEditorShortcuts(editor, monacoInstance, {
+                  onRunRef: runHandlerRef,
+                  onSubmitRef: submitHandlerRef,
+                });
+              }}
+              theme="codeduel-dark"
               options={{
                 fontSize: 13,
                 fontFamily: "'JetBrains Mono', 'Fira Code', monospace",
@@ -1222,13 +1343,13 @@ export default function DuelPage() {
                 cursorBlinking: 'smooth',
                 cursorSmoothCaretAnimation: 'on',
                 smoothScrolling: true,
-                tabSize: 2,
+                tabSize: 4,
+                detectIndentation: false,
                 wordWrap: 'on',
                 padding: { top: 12, bottom: 12 },
                 bracketPairColorization: { enabled: true },
                 guides: { bracketPairs: true },
                 readOnly: submitted,
-                backgroundColor: '#08080f',
               }}
             />
           </div>

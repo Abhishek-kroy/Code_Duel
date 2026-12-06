@@ -83,15 +83,20 @@ async function internalPost(path, body, options = {}) {
  * @param {string} player1Id
  * @param {string} player2Id
  * @param {string} [matchAttemptId]
+ * @param {{ status?: 'active'|'waiting', lazyProblem?: boolean }} [options]
  * @returns {Promise<string>} roomId returned by the backend
  */
-async function createRoom(player1Id, player2Id, matchAttemptId) {
+async function createRoom(player1Id, player2Id, matchAttemptId, options = {}) {
   const attemptId = matchAttemptId || crypto.randomUUID();
-  const data = await internalPost(CREATE_ROOM_PATH, {
+  const payload = {
     player1Id,
     player2Id,
     matchAttemptId: attemptId,
-  });
+  };
+  if (options.status) payload.status = options.status;
+  if (options.lazyProblem !== undefined) payload.lazyProblem = options.lazyProblem;
+
+  const data = await internalPost(CREATE_ROOM_PATH, payload);
 
   if (!data.roomId) {
     throw new Error(

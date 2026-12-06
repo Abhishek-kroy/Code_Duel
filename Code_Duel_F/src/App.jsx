@@ -1,5 +1,6 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { AuthProvider } from './context/AuthContext';
+import { SocketProvider } from './context/SocketContext';
 import ProtectedRoute from './components/ProtectedRoute';
 import LandingPage from './pages/LandingPage';
 import AuthPage from './pages/AuthPage';
@@ -21,7 +22,8 @@ export default function App() {
   return (
     <AuthProvider>
       <BrowserRouter>
-        <Routes>
+        <SocketProvider>
+          <Routes>
           {/* Public routes */}
           <Route path="/"                        element={<LandingPage />} />
           <Route path="/auth"                    element={<AuthPage />} />
@@ -124,7 +126,8 @@ export default function App() {
           {/* Catch-all — themed 404 */}
           <Route path="*" element={<NotFoundPage />} />
 
-        </Routes>
+          </Routes>
+        </SocketProvider>
       </BrowserRouter>
     </AuthProvider>
   );

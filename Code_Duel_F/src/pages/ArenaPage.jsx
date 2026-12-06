@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import Navbar from '../components/Navbar';
@@ -178,9 +178,10 @@ export default function ArenaPage() {
   const [leaderboard,  setLeaderboard]  = useState([]);
   const [loadingLdb,   setLoadingLdb]   = useState(true);
 
-  // Modal profile player
+  // Modal profile player + in-memory cache
   const [modalPlayer, setModalPlayer] = useState(null);
   const [loadingMod,  setLoadingMod]  = useState(false);
+  const playerCacheRef = useRef(new Map());
 
   const fetchUserProfile = useCallback(async () => {
     if (!user) return;
@@ -202,10 +203,19 @@ export default function ArenaPage() {
   }, []);
 
   const openPlayerModal = async (uid) => {
+    const cached = playerCacheRef.current.get(uid);
+    if (cached) {
+      setModalPlayer(cached);
+      return;
+    }
     setLoadingMod(true);
     try {
       const res = await fetch(`${API_BASE}/api/users/${uid}`);
-      if (res.ok) setModalPlayer(await res.json());
+      if (res.ok) {
+        const data = await res.json();
+        playerCacheRef.current.set(uid, data);
+        setModalPlayer(data);
+      }
     } catch { /* silent */ }
     finally { setLoadingMod(false); }
   };
